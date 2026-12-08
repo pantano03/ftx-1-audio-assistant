@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+models/
+logs/
+.env*
+signing-key.pem
+*private*.pem
+*.tar.gz
+.speaker-volume*
+.radio-profiles*
+.receiver-audio-recovery*
+.field-tuning*

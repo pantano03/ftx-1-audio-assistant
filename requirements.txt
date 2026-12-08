@@ -1,0 +1,5 @@
+piper-tts==1.8.0
+pyserial==3.5
+webrtcvad-wheels==2.0.14.post1
+numpy==2.2.6
+onnxruntime==1.23.2

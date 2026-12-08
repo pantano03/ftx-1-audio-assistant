@@ -1,0 +1,645 @@
+"""Offline speech assistant with explicitly confirmed FTX-1 settings."""
+import json
+import os
+import signal
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from collections import OrderedDict, deque
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from piper import PiperVoice
+from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sample, tuning_context, SERIAL_LOCK
+from field_tuning import FieldTuning
+from audio_controls import capture, cue, watch_controls
+from voice_activity import warm_detector
+from radio_audio import RadioAudio
+from radio_connection import Connections
+import system_power
+from speech_recognition import encoder_context, PROMPT
+from recognition_engine import transcribe
+from mode_commands import mode_command
+
+ROOT = Path(__file__).resolve().parent
+TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_context,MODES,SERIAL_LOCK)
+AUDIO = 'plughw:CARD=P10S,DEV=0'
+STATE = dict(frequency=None, mode=None, power=None, radio_connected=False,pending=None,
+             status='Loading voice', transcript='', seconds=None,last_activity=time.time())
+RADIO_AUDIO = RadioAudio(ROOT / '.receiver-audio-recovery.json',
+                        lambda error: STATE.update(radio_audio_error=error),
+                        timing=lambda value:STATE.update(mute_timing=value))
+LOCK = threading.RLock()
+REC = None
+BUSY = False
+MAINTENANCE = False
+SHUTTING_DOWN = False
+VOLUME_NOTICE = None
+CONNECTION_NOTICES = deque(maxlen=8)
+STOP_CAPTURE = threading.Event()
+CANCEL_CAPTURE = threading.Event()
+CONFIRM_CAPTURE = threading.Event()
+WORK = tempfile.TemporaryDirectory(prefix='ftx-voice-')
+WAV = Path(WORK.name) / 'recording.wav'
+VOICE = PiperVoice.load(str(ROOT / 'models/en_US-lessac-high.onnx'))
+SPEECH_CACHE = OrderedDict()
+
+ONES = dict(zip('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(), range(20)))
+ONES['oh'] = 0
+TENS = dict(zip('twenty thirty forty fifty sixty seventy eighty ninety'.split(), range(20, 100, 10)))
+SHUTDOWN_PHRASES={'shutdown','shut down','shut down the assistant','shutdown the assistant',
+                  'power off','turn off the assistant'}
+# Hamlib's FTX-1 table uses Yaesu defaults pending hardware calibration.
+# https://github.com/Hamlib/Hamlib/blob/master/rigs/yaesu/ftx1/ftx1.h
+SWR_SCALE = ((12, 1.0), (39, 1.35), (65, 1.5), (89, 2.0), (242, 5.0))
+
+def parse_shutdown(text):
+    return re.sub(r'\s+',' ',re.sub(r'[.!?;,]','',text.lower())).strip() in SHUTDOWN_PHRASES
+
+def whole(text):
+    if text.isdigit():
+        return text
+    parts = text.split()
+    if all(p in ONES and ONES[p] < 10 for p in parts):
+        return ''.join(str(ONES[p]) for p in parts)
+    if len(parts) == 1 and parts[0] in ONES:
+        return str(ONES[parts[0]])
+    if parts and parts[0] in TENS and (len(parts) == 1 or len(parts) == 2 and parts[1] in ONES and 0 < ONES[parts[1]] < 10):
+        return str(TENS[parts[0]] + (ONES[parts[1]] if len(parts) == 2 else 0))
+    raise ValueError('Please repeat the frequency using individual digits after point.')
+
+def parse(text):
+    text = re.sub(r'[!?;,]', '', text.lower()).strip().rstrip('.')
+    text = re.sub(r'\s+', ' ', text)
+    if parse_shutdown(text):
+        return 'shutdown',None
+    if text in ('start field tuning','start tuning','finish tuning','finish field tuning'):
+        return ('start field tuning' if text.startswith('start') else 'finish tuning'),None
+    if re.fullmatch(r'(?:(?:read|check)(?: the)? )?s[. ]*w[. ]*r', text):
+        return 'read swr', None
+    aliases = {}
+    for parameter in ('frequency', 'mode', 'power'):
+        for phrase in (parameter, 'current ' + parameter, 'read ' + parameter,
+                       'read the ' + parameter, 'tell me the ' + parameter,
+                       'what is the ' + parameter, "what's the " + parameter,
+                       'what is my ' + parameter):
+            aliases[phrase] = 'read ' + parameter
+    text = aliases.get(text, text)
+    if text in ('status', 'read frequency', 'read mode', 'read power', 'confirm', 'cancel', 'repeat'):
+        return text, None
+    selected_mode=mode_command(text)
+    if selected_mode is not None:return selected_mode
+    power_match = re.fullmatch(r'set power(?: to)? (.+?)(?: watts?)?', text)
+    if power_match:
+        return 'set power', int(whole(power_match[1]))
+    # Unrecognized speech must never fall through to numeric-setting prompts.
+    numeric_words = set(ONES) | set(TENS) | {'point', 'megahertz', 'mhz', 'kilohertz', 'khz', 'hertz', 'hz'}
+    if not text.startswith(('set frequency ',)) and any(
+            token not in numeric_words and not re.fullmatch(r'\d+(?:\.\d+)?', token)
+            for token in text.split()):
+        raise ValueError('Command not recognized. Please say status, read frequency, read mode, or read power.')
+    match = re.fullmatch(r'(?:set frequency(?: to)? )?(.+?)(?: (megahertz|mhz|kilohertz|khz|hertz|hz))?', text)
+    if not match:
+        raise ValueError('Command not recognized. Please try again.')
+    number, unit = match.groups()
+    pieces = re.split(r'\s+point\s+|\.', number)
+    if len(pieces) > 2:
+        raise ValueError('Please say one frequency.')
+    integer = whole(pieces[0])
+    fraction = ''
+    if len(pieces) == 2:
+        fraction = pieces[1]
+        if not fraction.isdigit():
+            tokens = fraction.split()
+            if not tokens or any(t not in ONES or ONES[t] > 9 for t in tokens):
+                raise ValueError('Please use individual digits after point.')
+            fraction = ''.join(str(ONES[t]) for t in tokens)
+    value = Decimal(integer + ('.' + fraction if fraction else ''))
+    hz = value * (1000 if unit in ('khz', 'kilohertz') else 1 if unit in ('hz', 'hertz') else 1000000)
+    if hz != int(hz) or not 1 <= hz < 100_000_000_000:
+        raise ValueError('Frequency is outside the supported range.')
+    return 'set frequency', int(hz)
+
+def frequency(hz):
+    digits = f'{hz % 1000000:06d}'.rstrip('0').ljust(3, '0')
+    return f'{hz // 1000000} point ' + ' '.join(digits) + ' megahertz'
+
+def reading_description(parameter, readings):
+    if parameter == 'frequency':
+        return 'Frequency. ' + frequency(readings['frequency'])
+    if parameter == 'mode':
+        mode = readings['mode']
+        return 'Mode. ' + mode if mode is not None else 'Mode readback is not supported by this radio profile.'
+    power = readings['power']
+    if power is None:
+        return 'Power readback in watts is not supported by this radio profile.'
+    return f"Configured {readings['power_unit']} power. {power} watts."
+
+def swr_description(raw):
+    if raw >= SWR_SCALE[-1][0]:
+        return 'Estimated S W R, five to one or higher.'
+    ratio = SWR_SCALE[0][1]
+    for (low, low_ratio), (high, high_ratio) in zip(SWR_SCALE, SWR_SCALE[1:]):
+        if raw <= high:
+            ratio = low_ratio + (high_ratio - low_ratio) * (max(raw, low) - low) / (high - low)
+            break
+    return f'Estimated S W R, {ratio:.1f} to one.'
+
+def read_swr():
+    port = STATE.get('radio_port')
+    raw = None
+    STATE['swr_raw'] = None
+    transmitting, _ = swr_sample(port)
+    if transmitting:
+        speak('Release the key, then say read S W R again.')
+        return
+    speak('With an antenna or dummy load connected, key briefly, then release.')
+    deadline = time.monotonic() + 15
+    saw_transmit = False
+    while time.monotonic() < deadline:
+        transmitting, sample = swr_sample(port)
+        if transmitting:
+            if not saw_transmit:
+                deadline = time.monotonic() + 10
+                STATE['status'] = 'Reading SWR. Release the key to hear the result.'
+                saw_transmit = True
+            if sample is not None:
+                raw = sample
+        elif saw_transmit:
+            break
+        time.sleep(.1)
+    if transmitting:
+        STATE['status'] = 'SWR check timed out during transmit. Release the key and try again.'
+    elif raw is None:
+        speak('No S W R reading.')
+    else:
+        STATE['swr_raw'] = raw
+        speak(swr_description(raw))
+
+@RADIO_AUDIO.muted
+def speak(text):
+    STATE['status'] = text
+    start = time.monotonic()
+    cached = SPEECH_CACHE.get(text)
+    chunks = iter(cached) if cached is not None else VOICE.synthesize(text)
+    saved = []
+    player = None
+    try:
+        for chunk in chunks:
+            if cached is None:
+                data = (chunk.sample_rate, chunk.sample_channels, chunk.audio_int16_bytes)
+            else:
+                data = chunk
+            if player is None:
+                STATE['speech_prepare_seconds'] = round(time.monotonic() - start, 3)
+                player = subprocess.Popen(['aplay', '-q', '-D', AUDIO, '-t', 'raw',
+                    '-f', 'S16_LE', '-r', str(data[0]), '-c', str(data[1])], stdin=subprocess.PIPE)
+            player.stdin.write(data[2])
+            player.stdin.flush()
+            saved.append(data)
+        if player is not None:
+            player.stdin.close()
+            if player.wait(timeout=120) != 0:
+                raise RuntimeError('Speaker playback failed')
+        if cached is None:
+            SPEECH_CACHE[text] = saved
+            # Cache synthesized replies only, never replace live CAT queries.
+            if len(SPEECH_CACHE) > 24:
+                SPEECH_CACHE.popitem(last=False)
+        else:
+            SPEECH_CACHE.move_to_end(text)
+    finally:
+        if player is not None and player.poll() is None:
+            player.kill()
+            player.wait()
+
+def command(text):
+    try:
+        action, value = parse(text)
+    except Exception:
+        STATE['pending'] = None
+        raise
+    if action == 'cancel':
+        STATE['pending'] = None
+        speak('Cancelled.')
+        return
+    if action in ('confirm', 'repeat'):
+        pending = STATE['pending']
+        if pending is None or time.monotonic() > pending['expires']:
+            STATE['pending'] = None
+            speak('No pending change. Please say the setting again.')
+            return
+        if action == 'repeat':
+            speak(pending['prompt'])
+            return
+        STATE['pending'] = None  # Never retry a write after an uncertain outcome.
+        if pending['action']=='radio_profile':
+            speak(CONNECTIONS.specify_model(pending['model']))
+            return
+        if pending['action']=='shutdown':
+            shutdown_system()
+            return
+        if pending['action'] in ('field_start','field_finish'):
+            try:
+                readings=(TUNING.start(pending['plan']) if pending['action']=='field_start'
+                          else TUNING.finish(pending['plan']))
+                STATE.update(readings)
+                speak(('Field tuning ready. C W. ' + str(readings['power']) + ' watts. ' + frequency(readings['frequency']) + '.')
+                      if pending['action']=='field_start' else 'Original frequency, mode and power restored.')
+            finally:STATE['field_tuning_active']=TUNING.active
+            return
+        readings = snapshot((pending['action'], pending['value']), pending['baseline'])
+        STATE.update(readings)
+        speak('Verified. ' + setting_description(pending['action'], pending['value']) + '.')
+        return
+    # Any new command supersedes the previous proposal.
+    STATE['pending'] = None
+    if action in ('start field tuning','finish tuning'):
+        plan=TUNING.plan_start() if action=='start field tuning' else TUNING.plan_finish()
+        settings=plan['target'] if action=='start field tuning' else plan['record']['original']
+        prompt=('Field tuning at ' if action=='start field tuning' else 'Restore ')+frequency(settings['frequency'])+', '+settings['mode']+', '+str(settings['power'])+' watts?'
+        speak(prompt)
+        STATE['pending']=dict(action='field_start' if action=='start field tuning' else 'field_finish',
+                              plan=plan,prompt=prompt,expires=time.monotonic()+90)
+        return
+    if action=='shutdown':
+        if not system_power.available():
+            speak('Shutdown needs one time administrator setup. The system will remain on.')
+            return
+        prompt='Shut down the assistant?'
+        speak(prompt)
+        STATE['pending']=dict(action='shutdown',prompt=prompt,expires=time.monotonic()+90)
+        return
+    if action == 'read swr':
+        read_swr()
+        return
+    if action in ('status', 'read frequency', 'read mode', 'read power'):
+        readings = snapshot()
+        STATE.update(readings)
+        if action == 'status':
+            speak('. '.join(reading_description(parameter, readings).rstrip('.')
+                            for parameter in ('frequency', 'mode', 'power')) + '.')
+        else:
+            speak(reading_description(action[5:], readings))
+        return
+    if action.startswith('set '):
+        if TUNING.active:raise ValueError('Finish tuning before changing operating settings.')
+        parameter = action[4:]
+        baseline = snapshot()
+        setting_frame(parameter, value, baseline)  # Validate before asking for confirmation.
+        prompt = 'Set ' + setting_description(parameter, value) + '?'
+        speak(prompt)
+        STATE['pending'] = dict(action=parameter, value=value, baseline=baseline,
+                                expires=time.monotonic() + 90, prompt=prompt)
+
+def setting_description(parameter, value):
+    if parameter == 'frequency':
+        return 'frequency to ' + frequency(value)
+    if parameter == 'mode':
+        return 'mode to ' + MODES[value]
+    return f'configured power to {value} watts'
+
+def shutdown_system():
+    global SHUTTING_DOWN
+    if not system_power.available():
+        speak('Shutdown permission is unavailable. The system will remain on.')
+        return
+    SHUTTING_DOWN=True
+    try:
+        speak('Shutting down the assistant.')
+        # This can run inside a command quiet period. Explicitly restore before
+        # requesting power-off; shutdown must not strand a connected radio muted.
+        try:RADIO_AUDIO.recover()
+        except Exception as error:
+            STATE['radio_audio_error']=str(error)  # Durable recovery record retained.
+        system_power.poweroff()
+    except Exception as error:
+        SHUTTING_DOWN=False
+        speak('Shutdown failed. The system is still on.')
+        print(repr(error),flush=True)
+
+def start_listening(confirmation=False):
+    global BUSY, REC
+    with LOCK:
+        if BUSY: return False
+        BUSY = True
+        if not confirmation:STATE['last_activity']=time.time()
+        REC = True
+        STOP_CAPTURE.clear()
+        CANCEL_CAPTURE.clear()
+        CONFIRM_CAPTURE.clear()
+        STATE['listen_requested_at']=time.monotonic()
+        epoch = STATE.get('connection_epoch',0)
+    threading.Thread(target=record_command, args=(confirmation,epoch), daemon=True).start()
+    return True
+
+def wheel_click():
+    global BUSY
+    with LOCK:
+        STATE['last_activity']=time.time()
+        pending = STATE['pending']
+        if pending is not None and REC:
+            CONFIRM_CAPTURE.set()
+            STOP_CAPTURE.set()
+            return
+        if BUSY: return
+        if pending is not None:
+            BUSY = True
+    if pending is None:
+        start_listening()
+        return
+    def apply_pending():
+        global BUSY
+        try: command('confirm')
+        except Exception as error:
+            STATE['pending'] = None
+            speak(str(error))
+        finally:
+            with LOCK: BUSY = SHUTTING_DOWN
+    threading.Thread(target=apply_pending,daemon=True).start()
+
+@RADIO_AUDIO.muted
+def record_command(confirmation=False,epoch=None):
+    global BUSY, REC
+    recognizing = False
+    try:
+        requested=STATE.get('listen_requested_at',time.monotonic())
+        STATE['listen_timing']={'mute_complete_seconds':round(time.monotonic()-requested,3)}
+        def listening_ready():
+            STATE['listen_timing']['ready_seconds']=round(time.monotonic()-requested,3)
+            STATE['status']='Click to confirm, say cancel, or remain silent to cancel.' if confirmation else 'Listening — pause when finished'
+        STATE['status'] = 'Opening microphone'
+        result = capture(AUDIO,WAV,STOP_CAPTURE,CANCEL_CAPTURE,
+                         listening_ready,confirmation=confirmation,
+                         timing=lambda value:STATE['listen_timing'].update(value))
+        with LOCK: REC = None
+        if confirmation and CONFIRM_CAPTURE.is_set() and not CANCEL_CAPTURE.is_set():
+            command('confirm')
+        elif result == 'complete':
+            cue(AUDIO,700)
+            recognizing = True
+            recognize(confirmation=confirmation,epoch=epoch)
+        else:
+            STATE['pending'] = None
+            speak({'cancelled':'Cancelled.', 'no_speech':'Cancelled.' if confirmation else 'I did not hear speech. Press the wheel and try again.',
+                   'too_long':'Recording was too long. Please try a shorter command.'}[result])
+    except Exception as error:
+        STATE['pending'] = None
+        STATE['status'] = 'Microphone error. Check the USB speakerphone and try again.'
+        print(repr(error),flush=True)
+    finally:
+        if not recognizing:
+            WAV.unlink(missing_ok=True)
+            with LOCK:
+                REC = None
+                BUSY = SHUTTING_DOWN
+
+def long_press():
+    global BUSY
+    with LOCK:
+        if REC:
+            CANCEL_CAPTURE.set()
+            STOP_CAPTURE.set()
+            return
+        if BUSY: return  # An already executing CAT operation cannot be undone.
+        STATE['pending'] = None
+        BUSY = True
+    def cancelled():
+        global BUSY
+        try: speak('Cancelled.')
+        finally:
+            with LOCK: BUSY = False
+    threading.Thread(target=cancelled,daemon=True).start()
+
+def adjust_volume(direction):
+    global VOLUME_NOTICE
+    STATE['last_activity']=time.time()
+    result = subprocess.run(['amixer','-c','P10S','sget','PCM'],capture_output=True,text=True,check=True,timeout=3)
+    match = re.search(r'Playback (\d+) \[',result.stdout)
+    if not match: raise RuntimeError('Speaker volume unavailable')
+    raw = max(0,min(4096,int(match[1]) + direction*128))
+    subprocess.run(['amixer','-q','-c','P10S','sset','PCM',str(raw),'unmute'],check=True,timeout=3)
+    STATE['volume_raw'] = raw
+    # Persist the wheel setting across application restarts and reboots.
+    target = ROOT / '.speaker-volume'
+    temporary = target.with_suffix('.tmp')
+    with temporary.open('w') as saved:
+        saved.write(str(raw))
+        saved.flush()
+        os.fsync(saved.fileno())
+    temporary.replace(target)
+    directory = os.open(ROOT,os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(directory)
+    finally: os.close(directory)
+    with LOCK:
+        VOLUME_NOTICE = (direction, time.monotonic())
+
+def restore_volume():
+    saved = ROOT / '.speaker-volume'
+    if saved.exists():
+        raw = max(0,min(4096,int(saved.read_text())))
+        subprocess.run(['amixer','-q','-c','P10S','sset','PCM',str(raw),'unmute'],check=True,timeout=3)
+        STATE['volume_raw'] = raw
+
+def controls_status(value):
+    if value == 'connected':
+        restore_volume()
+    STATE['controls'] = value
+
+def claim_volume_notice(now):
+    global BUSY, VOLUME_NOTICE
+    with LOCK:
+        # Do not speak into the microphone or overlap a command reply.
+        if BUSY or VOLUME_NOTICE is None or now - VOLUME_NOTICE[1] < .3:
+            return None
+        direction = VOLUME_NOTICE[0]
+        VOLUME_NOTICE = None
+        BUSY = True
+        return direction
+
+def announce_volume_changes():
+    global BUSY
+    while True:
+        notice=None
+        with LOCK:
+            if not BUSY and CONNECTION_NOTICES:
+                notice=CONNECTION_NOTICES.popleft()
+                BUSY=True
+        if notice is not None:
+            try:speak(notice)
+            except Exception as error:print(repr(error),flush=True)
+            finally:
+                with LOCK:BUSY=False
+            continue
+        direction = claim_volume_notice(time.monotonic())
+        if direction is None:
+            time.sleep(.05)
+            continue
+        try:
+            speak('Volume up.' if direction > 0 else 'Volume down.')
+        except Exception as error:
+            print('Volume announcement failed:',repr(error),flush=True)
+        finally:
+            with LOCK: BUSY = False
+
+def recognize(confirmation=False,epoch=None):
+    global BUSY
+    auto_confirmation = False
+    try:
+        STATE['status'] = 'Recognizing speech'
+        with wave.open(str(WAV), 'rb') as src:
+            import array
+            context=encoder_context(src.getnframes(),src.getframerate())
+            samples = array.array('h', src.readframes(src.getnframes()))
+        if len(samples) < 4800 or not samples or sum(s*s for s in samples) / len(samples) < 10000:
+            raise ValueError('I did not hear a command. Please try again.')
+        start = time.monotonic()
+        STATE['recognition_context']=context
+        transcript,backend,fallback = transcribe(ROOT,WAV,context,PROMPT)
+        STATE['seconds'] = round(time.monotonic() - start, 2)
+        STATE['transcript'] = transcript
+        STATE['recognition_backend'] = backend
+        STATE['recognition_fallback'] = fallback
+        if epoch is not None and epoch != STATE.get('connection_epoch',0):
+            STATE['pending']=None
+            speak('Radio connection changed. Please repeat the command.')
+        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']):
+            model=STATE['transcript'].strip().rstrip('.')
+            if model.lower()=='cancel':
+                command('cancel')
+            elif not model or len(model)>100:
+                speak('Please say the radio manufacturer and model.')
+            else:
+                prompt='Use radio '+model+'?'
+                speak(prompt)
+                STATE['pending']=dict(action='radio_profile',model=model,
+                    prompt=prompt,expires=time.monotonic()+90)
+                auto_confirmation=True
+        elif confirmation:
+            # Speech in this window may cancel, but can never approve a write.
+            command('cancel')
+        else:
+            previous = STATE['pending']
+            command(STATE['transcript'])
+            auto_confirmation = STATE['pending'] is not None and STATE['pending'] is not previous
+    except ValueError as error:
+        STATE['pending'] = None
+        speak(str(error))
+    except Exception as error:
+        STATE['pending'] = None
+        speak('Could not complete the command. Please read the current setting before trying again.')
+        print(repr(error), flush=True)
+    finally:
+        WAV.unlink(missing_ok=True)
+        with LOCK:
+            BUSY = SHUTTING_DOWN
+            if auto_confirmation and not SHUTTING_DOWN:
+                start_listening(confirmation=True)
+
+PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>FTX-1 audio assistant</title>
+<style>body{font:22px system-ui;max-width:750px;margin:30px auto;padding:20px}button{font:inherit;padding:20px;margin:8px}#status{padding:20px;background:#eee}</style>
+<h1>FTX-1 audio assistant</h1><p>Live radio — confirmed setting changes.</p>
+<p>Click the speakerphone wheel, wait for the tone, then speak. Recording finishes after 1.5 seconds of silence. Turn the wheel for volume. After a proposed change and its tone, click to confirm or say “cancel.” Silence for 1.5 seconds cancels. Wait for spoken prompts to finish before clicking.</p>
+<p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
+<p>With an antenna or dummy load connected, say “read SWR.” After the prompt, key the FTX-1 briefly and release to hear the estimate.</p>
+<p>Say “start field tuning” for temporary CW and minimum CAT power. Say “finish tuning” to restore the saved frequency, mode and power. Confirm each proposal with the wheel. Keying remains manual.</p>
+<button onclick="send('start')">Listen</button><button onclick="send('cancel')">Cancel</button>
+<p id="status" role="status"></p><p id="heard"></p><p id="timing"></p>
+<script>async function send(action){let r=await fetch('/'+action,{method:'POST'});if(!r.ok)alert(await r.text());}
+setInterval(async()=>{let s=await(await fetch('/status')).json();document.getElementById('status').textContent=s.status;document.getElementById('heard').textContent='Heard: '+s.transcript;document.getElementById('timing').textContent=s.seconds===null?'':'Recognition: '+s.seconds+' seconds';},600);</script></html>'''
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with LOCK:
+            status=dict(STATE,busy=BUSY,recording=bool(REC),maintenance=MAINTENANCE)
+        data = json.dumps(status).encode() if self.path == '/status' else PAGE.encode()
+        self.send_response(200)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Type', 'application/json' if self.path == '/status' else 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        global BUSY, MAINTENANCE
+        if self.path.startswith('/maintenance/'):
+            if self.client_address[0]!='127.0.0.1':
+                self.send_error(403);return
+            with LOCK:
+                if self.path=='/maintenance/acquire':
+                    if BUSY or STATE['pending'] is not None or time.time()-STATE['last_activity']<300:
+                        self.send_error(409,'Assistant is in use.');return
+                    MAINTENANCE=True;BUSY=True
+                elif self.path=='/maintenance/release':MAINTENANCE=False;BUSY=False
+                else:self.send_error(404);return
+            try:RADIO_AUDIO.recover()
+            except Exception:
+                with LOCK:MAINTENANCE=False;BUSY=False
+                self.send_error(409,'Receiver audio recovery is pending.');return
+            self.send_response(204);self.end_headers();return
+        if self.path == '/start':
+            if not start_listening():
+                self.send_error(409, 'Wait for the reply to finish.')
+                return
+        elif self.path == '/cancel': long_press()
+        elif self.path == '/stop' and REC: STOP_CAPTURE.set()  # Old page compatibility.
+        else:
+            self.send_error(404)
+            return
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+def connection_changed(event,profile,message):
+    with LOCK:
+        if event in ('connected','disconnected'):
+            STATE['connection_epoch']=STATE.get('connection_epoch',0)+1
+            STATE['pending']=None
+            if REC:
+                CANCEL_CAPTURE.set();STOP_CAPTURE.set()
+        if event=='connected':
+            STATE.update(profile['readings'])
+            STATE.update(radio_connected=True,radio_name=profile['name'],radio_setup_required=False)
+            STATE['field_tuning_active']=TUNING.active
+            if TUNING.active:message+=' Saved field tuning session. Say finish tuning to restore.'
+        elif event=='disconnected':
+            STATE.update(radio_connected=False,frequency=None,mode=None,power=None)
+        elif event=='unknown':
+            STATE.update(radio_connected=False,radio_setup_required=True)
+        elif event=='error':
+            STATE['connection_error']=message
+            return
+        CONNECTION_NOTICES.append(message)
+
+CONNECTIONS=Connections(ROOT / '.radio-profiles.json',configure,snapshot,connection_changed,
+                        busy=lambda:BUSY,heartbeat=ping)
+
+if __name__ == '__main__':
+    def shutdown(signum, frame):
+        try: RADIO_AUDIO.recover()
+        finally:
+            configure(None)
+            raise SystemExit(0)
+    signal.signal(signal.SIGTERM,shutdown)
+    signal.signal(signal.SIGINT,shutdown)
+    # Restore before any startup speech; fail service startup rather than announce
+    # at an unintended hardware default. systemd retries after USB becomes ready.
+    restore_volume()
+    STATE['speech_detector'] = warm_detector()
+    configure(None)
+    CONNECTIONS.tick()
+    try:RADIO_AUDIO.recover()
+    except Exception as error:STATE['radio_audio_error']=str(error)
+    if CONNECTION_NOTICES:
+        speak(CONNECTION_NOTICES.popleft())
+    else:speak('Assistant ready. Waiting for a radio.')
+    STATE['field_tuning_active']=TUNING.active
+    threading.Thread(target=CONNECTIONS.run,daemon=True).start()
+    threading.Thread(target=announce_volume_changes,daemon=True).start()
+    threading.Thread(target=watch_controls,args=(wheel_click,long_press,adjust_volume,
+        controls_status,lambda seconds:STATE.update(button_event_delay_seconds=round(seconds,3))),daemon=True).start()
+    ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
