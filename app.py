@@ -17,6 +17,7 @@ from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sampl
 from field_tuning import FieldTuning
 from audio_controls import capture, cue, watch_controls
 from voice_activity import warm_detector
+import assistant_updates as UPDATES
 from radio_audio import RadioAudio
 from radio_connection import Connections
 import system_power
@@ -29,6 +30,7 @@ TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_c
 AUDIO = 'plughw:CARD=P10S,DEV=0'
 STATE = dict(frequency=None, mode=None, power=None, radio_connected=False,pending=None,
              status='Loading voice', transcript='', seconds=None,last_activity=time.time())
+STATE['assistant_version'] = UPDATES.installed_version(ROOT)
 RADIO_AUDIO = RadioAudio(ROOT / '.receiver-audio-recovery.json',
                         lambda error: STATE.update(radio_audio_error=error),
                         timing=lambda value:STATE.update(mute_timing=value))
@@ -74,6 +76,8 @@ def whole(text):
 def parse(text):
     text = re.sub(r'[!?;,]', '', text.lower()).strip().rstrip('.')
     text = re.sub(r'\s+', ' ', text)
+    if UPDATES.action(text):
+        return 'assistant_update', None
     if parse_shutdown(text):
         return 'shutdown',None
     if text in ('start field tuning','start tuning','finish tuning','finish field tuning'):
@@ -242,6 +246,11 @@ def command(text):
         if pending['action']=='shutdown':
             shutdown_system()
             return
+        if pending['action']=='assistant_update':
+            speak('Installing assistant update.')
+            UPDATES.install(pending['update_id'])
+            STATE['status']='Installing assistant update'
+            return
         if pending['action'] in ('field_start','field_finish'):
             try:
                 readings=(TUNING.start(pending['plan']) if pending['action']=='field_start'
@@ -257,6 +266,19 @@ def command(text):
         return
     # Any new command supersedes the previous proposal.
     STATE['pending'] = None
+    if action=='assistant_update':
+        if TUNING.active:
+            raise ValueError('Finish tuning before updating the assistant.')
+        speak('Checking for assistant updates.')
+        update = UPDATES.check()
+        if update['status']=='current':
+            speak('The assistant is up to date.')
+            return
+        prompt='Update found. Install now?'
+        speak(prompt)
+        STATE['pending']=dict(action='assistant_update',update_id=update['id'],
+                              version=update['version'],prompt=prompt,expires=time.monotonic()+90)
+        return
     if action in ('start field tuning','finish tuning'):
         plan=TUNING.plan_start() if action=='start field tuning' else TUNING.plan_finish()
         settings=plan['target'] if action=='start field tuning' else plan['record']['original']
@@ -503,10 +525,10 @@ def recognize(confirmation=False,epoch=None):
         STATE['transcript'] = transcript
         STATE['recognition_backend'] = backend
         STATE['recognition_fallback'] = fallback
-        if epoch is not None and epoch != STATE.get('connection_epoch',0):
+        if epoch is not None and epoch != STATE.get('connection_epoch',0) and not UPDATES.action(STATE['transcript']):
             STATE['pending']=None
             speak('Radio connection changed. Please repeat the command.')
-        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']):
+        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']) and not UPDATES.action(STATE['transcript']):
             model=STATE['transcript'].strip().rstrip('.')
             if model.lower()=='cancel':
                 command('cancel')
@@ -542,6 +564,7 @@ def recognize(confirmation=False,epoch=None):
 PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>FTX-1 audio assistant</title>
 <style>body{font:22px system-ui;max-width:750px;margin:30px auto;padding:20px}button{font:inherit;padding:20px;margin:8px}#status{padding:20px;background:#eee}</style>
 <h1>FTX-1 audio assistant</h1><p>Live radio — confirmed setting changes.</p>
+<p>Say “update assistant” to check for assistant updates.</p>
 <p>Click the speakerphone wheel, wait for the tone, then speak. Recording finishes after 1.5 seconds of silence. Turn the wheel for volume. After a proposed change and its tone, click to confirm or say “cancel.” Silence for 1.5 seconds cancels. Wait for spoken prompts to finish before clicking.</p>
 <p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
 <p>With an antenna or dummy load connected, say “read SWR.” After the prompt, key the FTX-1 briefly and release to hear the estimate.</p>
@@ -564,12 +587,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global BUSY, MAINTENANCE
+        if self.path=='/updates/notice':
+            if self.client_address[0]!='127.0.0.1':
+                self.send_error(403);return
+            message=UPDATES.notice()
+            if message:
+                with LOCK:CONNECTION_NOTICES.append(message)
+            self.send_response(204);self.end_headers();return
         if self.path.startswith('/maintenance/'):
             if self.client_address[0]!='127.0.0.1':
                 self.send_error(403);return
             with LOCK:
-                if self.path=='/maintenance/acquire':
-                    if BUSY or STATE['pending'] is not None or time.time()-STATE['last_activity']<300:
+                if self.path in ('/maintenance/acquire','/maintenance/update-acquire'):
+                    if BUSY or STATE['pending'] is not None or TUNING.active or (self.path=='/maintenance/acquire' and time.time()-STATE['last_activity']<300):
                         self.send_error(409,'Assistant is in use.');return
                     MAINTENANCE=True;BUSY=True
                 elif self.path=='/maintenance/release':MAINTENANCE=False;BUSY=False
@@ -634,6 +664,8 @@ if __name__ == '__main__':
     CONNECTIONS.tick()
     try:RADIO_AUDIO.recover()
     except Exception as error:STATE['radio_audio_error']=str(error)
+    update_notice=UPDATES.notice()
+    if update_notice:speak(update_notice)
     if CONNECTION_NOTICES:
         speak(CONNECTION_NOTICES.popleft())
     else:speak('Assistant ready. Waiting for a radio.')
