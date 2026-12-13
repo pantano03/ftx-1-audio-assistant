@@ -1,5 +1,7 @@
 # Signed application updates
 
+[Help home](README.md) · [Wi-Fi setup](WIFI.md) · [FTX-1 settings](FTX1_SETUP.md)
+
 This is an application release channel for a provisioned Orange Pi 5 Max running the tested Jammy, Hamlib, Piper, Silero and RKNN runtime. It does not provision a fresh OS, change radio firmware, replace speech models or install arbitrary Python packages.
 
 ## Operator commands

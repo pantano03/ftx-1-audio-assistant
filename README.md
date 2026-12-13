@@ -1,5 +1,7 @@
 # FTX-1 Audio Assistant
 
+**[User help and setup guide](docs/README.md)**
+
 Offline speech control for an accessible amateur-radio companion, currently tested on an Orange Pi 5 Max with a P10S speakerphone and Yaesu FTX-1. Whisper uses the RK3588 NPU encoder; Piper provides spoken replies; Silero detects speech in background noise.
 
 Click the speakerphone wheel, wait for the cue, speak, then pause. Turn the wheel for persistent volume control. Setting proposals require a wheel click; spoken cancellation or silence cancels them.

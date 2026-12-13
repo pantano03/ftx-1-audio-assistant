@@ -1,5 +1,7 @@
 # Voice commands
 
+[Help home](README.md) · [Wi-Fi setup](WIFI.md) · [FTX-1 settings](FTX1_SETUP.md)
+
 Click the wheel, wait for the tone, speak, and pause. Recording ends after 1.5 seconds without speech.
 
 Say **help**, **list commands**, or **what can I say** to hear the complete guide. Unrecognized commands and unknown mode names read the same guide. While help is speaking, **click the wheel to stop it**; the assistant says **“Help cancelled.”**
@@ -21,6 +23,10 @@ Say **help**, **list commands**, or **what can I say** to hear the complete guid
 | `shutdown` | Shutdown, or power off, shuts down the assistant. |
 | `repeat` | Repeat reads a pending proposal again. |
 | `cancel` | Cancel cancels a pending proposal. |
+
+## Additional accepted phrases
+
+Read commands also accept current frequency, read the frequency, tell me the frequency, what is the frequency, what is my frequency, and the corresponding phrases for mode or power. Help also accepts help me, list all commands, available commands and what commands can I use. Mode selection accepts set, change, select or switch mode to, optionally with the word the before mode. Use an exact mode name or abbreviation; ambiguous sideband alone asks which sideband.
 
 ## Mode choices
 
