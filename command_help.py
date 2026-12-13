@@ -53,7 +53,8 @@ def spoken_help(unrecognized=False):
     return (
         intro + ' Click the wheel to cancel this help. ' + ' '.join(texts[:5]),
         ' '.join(texts[5:8]),
-        'Mode choices are: ' + ', '.join(name for name, _ in MODE_CHOICES) + '. '
+        'Mode choices are: ' + '. '.join(', '.join(name for name, _ in MODE_CHOICES[start:start+3])
+                                       for start in range(0, len(MODE_CHOICES), 3)) + '. '
         'Available modes and setting limits depend on the radio.',
         ' '.join(texts[8:11]),
         ' '.join(texts[11:]),

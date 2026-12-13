@@ -56,7 +56,7 @@ class HelpTests(unittest.TestCase):
         app.STATE['pending'] = {'action': 'power', 'value': 6}
         app.command('help')
         self.assertIsNone(app.STATE['pending'])
-        self.assertEqual([call.args[0] for call in self.speak.call_args_list], list(spoken_help()))
+        self.assertEqual([call.args[0] for call in self.speak.call_args_list], [' '.join(spoken_help())])
         self.assert_no_actions()
 
     def test_unrecognized_speech_and_modes_get_full_help_without_actions(self):
@@ -67,7 +67,7 @@ class HelpTests(unittest.TestCase):
                 app.command(text)
                 self.assertIsNone(app.STATE['pending'])
                 self.assertEqual([call.args[0] for call in self.speak.call_args_list],
-                                 list(spoken_help(unrecognized=True)))
+                                 [' '.join(spoken_help(unrecognized=True))])
                 self.assert_no_actions()
 
     def test_bad_frequency_keeps_specific_validation_error(self):
@@ -92,7 +92,7 @@ class HelpTests(unittest.TestCase):
         app.STATE.update(radio_setup_required=True, connection_epoch=9)
         self.recognize('Help.')
         self.assertIsNone(app.STATE['pending'])
-        self.assertEqual([call.args[0] for call in self.speak.call_args_list], list(spoken_help()))
+        self.assertEqual([call.args[0] for call in self.speak.call_args_list], [' '.join(spoken_help())])
         self.assert_no_actions()
 
     def test_help_or_unknown_in_confirmation_never_confirms(self):
@@ -102,7 +102,7 @@ class HelpTests(unittest.TestCase):
                 app.STATE['pending'] = {'action': 'power', 'value': 6}
                 listening = self.recognize(text, confirmation=True)
                 self.assertIsNone(app.STATE['pending'])
-                self.assertEqual(len(self.speak.call_args_list), len(spoken_help()))
+                self.assertEqual(len(self.speak.call_args_list), 1)
                 listening.assert_not_called()
                 self.assert_no_actions()
 

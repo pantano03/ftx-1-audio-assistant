@@ -4,7 +4,7 @@ This is an application release channel for a provisioned Orange Pi 5 Max running
 
 ## Operator commands
 
-Click the P10S wheel and say **update assistant** or **check for assistant updates**. An available, verified release produces **“Update found. Install now?”** A quick wheel press confirms. Spoken cancellation or silence cancels. Updates do not transmit or key the radio. Finish an active field-tuning session before updating.
+Click the P10S wheel and say **update assistant** or **check for assistant updates**. An available, verified release asks whether to install it, ending with **“Is that correct?”** A quick wheel press confirms. Spoken cancellation or silence cancels. Updates do not transmit or key the radio. Finish an active field-tuning session before updating.
 
 A daily check runs silently around 03:30 America/Los_Angeles. It never installs an application release automatically. The explicit voice command checks again. Linux packages are checked daily around 03:00 and installed weekly Sunday 04:00 while idle; those jobs do not reboot automatically.
 

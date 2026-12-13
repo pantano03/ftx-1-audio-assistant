@@ -10,6 +10,6 @@ Commands include `status`, `read frequency`, `read mode`, `read power`, `set fre
 
 This repository contains application source and hardware-free tests. It excludes operating-system images, model weights, native runtime binaries, device profiles, credentials and signing private keys. A provisioned device supplies the runtime and model files described by `model-manifest.json`. Third-party model notices are in `licenses/`.
 
-Signed application releases use a public verification key pinned on each provisioned device. Say **update assistant** to check; **“Update found. Install now?”** opens the normal wheel-confirmation flow. Failed startup rolls back automatically. See [release and maintenance instructions](docs/UPDATES.md). This repository supplies application updates for the tested runtime, not a fresh OS image.
+Signed application releases use a public verification key pinned on each provisioned device. Say **update assistant** to check; the installation question opens the normal wheel-confirmation flow. Failed startup rolls back automatically. See [release and maintenance instructions](docs/UPDATES.md). This repository supplies application updates for the tested runtime, not a fresh OS image.
 
 Run hardware-free checks with Python 3.10+: `python -m pip install pyserial==3.5`, then `python scripts/run_ci_tests.py`. These tests substitute the voice model; they do not measure live microphone or NPU performance.

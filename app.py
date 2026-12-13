@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import wave
+from contextlib import ExitStack
 from collections import OrderedDict, deque
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,7 @@ from speech_recognition import encoder_context, PROMPT
 from recognition_engine import transcribe
 from mode_commands import mode_command
 from command_help import UnrecognizedCommand, is_help, spoken_help
+from speech_stream import confirmation_question, prefetched_sentences
 
 ROOT = Path(__file__).resolve().parent
 TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_context,MODES,SERIAL_LOCK)
@@ -198,7 +200,10 @@ def speak(text, help_audio=False):
     chunks = iter(cached) if cached is not None else VOICE.synthesize(text)
     saved = []
     player = None
+    synthesis = ExitStack()
     try:
+        if help_audio and cached is None:
+            chunks = synthesis.enter_context(prefetched_sentences(chunks, HELP_CANCEL))
         for chunk in chunks:
             if help_audio and HELP_CANCEL.is_set():
                 break
@@ -252,6 +257,7 @@ def speak(text, help_audio=False):
         if player is not None and player.poll() is None:
             player.kill()
             player.wait()
+        synthesis.close()
 
 
 def stop_help_player(player):
@@ -270,10 +276,9 @@ def say_help(unrecognized=False):
         HELP_ACTIVE = True
         STATE['help_playing'] = True
     try:
-        for chunk in spoken_help(unrecognized=unrecognized):
-            if HELP_CANCEL.is_set():
-                break
-            speak(chunk, help_audio=True)
+        # One playback process spans the entire guide; look-ahead synthesis
+        # keeps the next short sentence ready while existing PCM is playing.
+        speak(' '.join(spoken_help(unrecognized=unrecognized)), help_audio=True)
     finally:
         with LOCK:
             HELP_ACTIVE = False
@@ -342,7 +347,7 @@ def command(text):
         if update['status']=='current':
             speak('The assistant is up to date.')
             return
-        prompt='Update found. Install now?'
+        prompt=confirmation_question('Update found. Install the assistant update')
         speak(prompt)
         STATE['pending']=dict(action='assistant_update',update_id=update['id'],
                               version=update['version'],prompt=prompt,expires=time.monotonic()+90)
@@ -350,7 +355,7 @@ def command(text):
     if action in ('start field tuning','finish tuning'):
         plan=TUNING.plan_start() if action=='start field tuning' else TUNING.plan_finish()
         settings=plan['target'] if action=='start field tuning' else plan['record']['original']
-        prompt=('Field tuning at ' if action=='start field tuning' else 'Restore ')+frequency(settings['frequency'])+', '+settings['mode']+', '+str(settings['power'])+' watts?'
+        prompt=confirmation_question(('Field tuning at ' if action=='start field tuning' else 'Restore ')+frequency(settings['frequency'])+', '+settings['mode']+', '+str(settings['power'])+' watts')
         speak(prompt)
         STATE['pending']=dict(action='field_start' if action=='start field tuning' else 'field_finish',
                               plan=plan,prompt=prompt,expires=time.monotonic()+90)
@@ -359,7 +364,7 @@ def command(text):
         if not system_power.available():
             speak('Shutdown needs one time administrator setup. The system will remain on.')
             return
-        prompt='Shut down the assistant?'
+        prompt=confirmation_question('Shut down the assistant')
         speak(prompt)
         STATE['pending']=dict(action='shutdown',prompt=prompt,expires=time.monotonic()+90)
         return
@@ -380,7 +385,7 @@ def command(text):
         parameter = action[4:]
         baseline = snapshot()
         setting_frame(parameter, value, baseline)  # Validate before asking for confirmation.
-        prompt = 'Set ' + setting_description(parameter, value) + '?'
+        prompt = confirmation_question('Set ' + setting_description(parameter, value))
         speak(prompt)
         STATE['pending'] = dict(action=parameter, value=value, baseline=baseline,
                                 expires=time.monotonic() + 90, prompt=prompt)
@@ -607,7 +612,7 @@ def recognize(confirmation=False,epoch=None):
             elif not model or len(model)>100:
                 speak('Please say the radio manufacturer and model.')
             else:
-                prompt='Use radio '+model+'?'
+                prompt=confirmation_question('Use radio '+model)
                 speak(prompt)
                 STATE['pending']=dict(action='radio_profile',model=model,
                     prompt=prompt,expires=time.monotonic()+90)

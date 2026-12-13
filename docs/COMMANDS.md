@@ -35,3 +35,5 @@ If automatic identification asks for a radio model, say its manufacturer and mod
 The assistant does not key the transmitter. SWR sampling requires manual keying with an antenna or dummy load connected.
 
 Version 1.0.1 also accepts the single word **update**. On version 1.0.0, use **update assistant** to obtain this release.
+
+Version 1.0.2 pre-generates the next short help sentences during continuous playback to avoid synthesis gaps. Confirmation requests end with the rising spoken question “Is that correct?”; verified readbacks remain statements. Wheel confirmation and help cancellation are unchanged.
