@@ -22,7 +22,7 @@ class UpdateCommandTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
 
     def test_aliases_parse_as_system_update(self):
-        for text in ['UPDATE ASSISTANT','update the assistant','check for assistant updates','check for updates']:
+        for text in ['UPDATE', 'UPDATE ASSISTANT','update the assistant','check for assistant updates','check for updates']:
             self.assertEqual(app.parse(text),('assistant_update',None))
 
     def test_click_confirmation_queues_prepared_release_once(self):

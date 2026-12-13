@@ -15,7 +15,7 @@ def installed_version(root):
 
 def action(text):
     text = ' '.join(text.lower().strip().rstrip('.!?').split())
-    return text in {'update assistant','update the assistant','check for assistant updates',
+    return text in {'update','update assistant','update the assistant','check for assistant updates',
                     'check assistant updates','check for updates','update assistance'}
 
 

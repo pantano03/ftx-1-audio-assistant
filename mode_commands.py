@@ -1,5 +1,6 @@
 """Exact mode aliases. Never choose a mode by fuzzy spelling or confidence."""
 import re
+from command_help import UnrecognizedCommand
 
 ALIASES={
     'usb':'2','uppersideband':'2',
@@ -14,7 +15,8 @@ ALIASES={
     'narrowam':'D','amnarrow':'D','amn':'D',
     'datafm':'A','narrowdatafm':'F',
     'c4fm':'H','cfourfm':'H','c4fmdn':'H','c4fmdigitalnarrow':'H',
-    'c4fmvw':'I','c4fmvoicewide':'I',
+    'cfourfmdigitalnarrow':'H',
+    'c4fmvw':'I','c4fmvoicewide':'I','cfourfmvoicewide':'I',
 }
 
 def mode_command(text):
@@ -26,5 +28,5 @@ def mode_command(text):
     if compact in ('ssb','sideband'):
         raise ValueError('Please specify upper sideband or lower sideband.')
     if compact not in ALIASES:
-        raise ValueError('Mode not recognized. Please repeat the mode name.')
+        raise UnrecognizedCommand('Mode not recognized.')
     return 'set mode',ALIASES[compact]

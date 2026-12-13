@@ -24,6 +24,7 @@ import system_power
 from speech_recognition import encoder_context, PROMPT
 from recognition_engine import transcribe
 from mode_commands import mode_command
+from command_help import UnrecognizedCommand, is_help, spoken_help
 
 ROOT = Path(__file__).resolve().parent
 TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_context,MODES,SERIAL_LOCK)
@@ -44,6 +45,9 @@ CONNECTION_NOTICES = deque(maxlen=8)
 STOP_CAPTURE = threading.Event()
 CANCEL_CAPTURE = threading.Event()
 CONFIRM_CAPTURE = threading.Event()
+HELP_CANCEL = threading.Event()
+HELP_ACTIVE = False
+HELP_PLAYER = None
 WORK = tempfile.TemporaryDirectory(prefix='ftx-voice-')
 WAV = Path(WORK.name) / 'recording.wav'
 VOICE = PiperVoice.load(str(ROOT / 'models/en_US-lessac-high.onnx'))
@@ -76,6 +80,8 @@ def whole(text):
 def parse(text):
     text = re.sub(r'[!?;,]', '', text.lower()).strip().rstrip('.')
     text = re.sub(r'\s+', ' ', text)
+    if is_help(text):
+        return 'help', None
     if UPDATES.action(text):
         return 'assistant_update', None
     if parse_shutdown(text):
@@ -104,10 +110,10 @@ def parse(text):
     if not text.startswith(('set frequency ',)) and any(
             token not in numeric_words and not re.fullmatch(r'\d+(?:\.\d+)?', token)
             for token in text.split()):
-        raise ValueError('Command not recognized. Please say status, read frequency, read mode, or read power.')
+        raise UnrecognizedCommand('Command not recognized.')
     match = re.fullmatch(r'(?:set frequency(?: to)? )?(.+?)(?: (megahertz|mhz|kilohertz|khz|hertz|hz))?', text)
     if not match:
-        raise ValueError('Command not recognized. Please try again.')
+        raise UnrecognizedCommand('Command not recognized.')
     number, unit = match.groups()
     pieces = re.split(r'\s+point\s+|\.', number)
     if len(pieces) > 2:
@@ -184,7 +190,8 @@ def read_swr():
         speak(swr_description(raw))
 
 @RADIO_AUDIO.muted
-def speak(text):
+def speak(text, help_audio=False):
+    global HELP_PLAYER
     STATE['status'] = text
     start = time.monotonic()
     cached = SPEECH_CACHE.get(text)
@@ -193,6 +200,8 @@ def speak(text):
     player = None
     try:
         for chunk in chunks:
+            if help_audio and HELP_CANCEL.is_set():
+                break
             if cached is None:
                 data = (chunk.sample_rate, chunk.sample_channels, chunk.audio_int16_bytes)
             else:
@@ -201,13 +210,33 @@ def speak(text):
                 STATE['speech_prepare_seconds'] = round(time.monotonic() - start, 3)
                 player = subprocess.Popen(['aplay', '-q', '-D', AUDIO, '-t', 'raw',
                     '-f', 'S16_LE', '-r', str(data[0]), '-c', str(data[1])], stdin=subprocess.PIPE)
-            player.stdin.write(data[2])
-            player.stdin.flush()
+                if help_audio:
+                    with LOCK:
+                        HELP_PLAYER = player
+                        if HELP_CANCEL.is_set():
+                            stop_help_player(player)
+            try:
+                player.stdin.write(data[2])
+                player.stdin.flush()
+            except (BrokenPipeError, OSError):
+                if help_audio and HELP_CANCEL.is_set():
+                    break
+                raise
             saved.append(data)
         if player is not None:
-            player.stdin.close()
-            if player.wait(timeout=120) != 0:
+            try:
+                player.stdin.close()
+            except (BrokenPipeError, OSError):
+                if not (help_audio and HELP_CANCEL.is_set()):
+                    raise
+            if help_audio and HELP_CANCEL.is_set():
+                stop_help_player(player)
+                player.wait(timeout=3)
+                return
+            if player.wait(timeout=120) != 0 and not (help_audio and HELP_CANCEL.is_set()):
                 raise RuntimeError('Speaker playback failed')
+        if help_audio and HELP_CANCEL.is_set():
+            return  # Never cache a partial announcement as a complete reply.
         if cached is None:
             SPEECH_CACHE[text] = saved
             # Cache synthesized replies only, never replace live CAT queries.
@@ -216,16 +245,55 @@ def speak(text):
         else:
             SPEECH_CACHE.move_to_end(text)
     finally:
+        if help_audio:
+            with LOCK:
+                if HELP_PLAYER is player:
+                    HELP_PLAYER = None
         if player is not None and player.poll() is None:
             player.kill()
             player.wait()
 
+
+def stop_help_player(player):
+    if player is not None and player.poll() is None:
+        try:
+            player.terminate()
+        except ProcessLookupError:
+            pass  # Playback finished between poll and terminate.
+
+
+def say_help(unrecognized=False):
+    global HELP_ACTIVE
+    with LOCK:
+        STATE['pending'] = None
+        HELP_CANCEL.clear()
+        HELP_ACTIVE = True
+        STATE['help_playing'] = True
+    try:
+        for chunk in spoken_help(unrecognized=unrecognized):
+            if HELP_CANCEL.is_set():
+                break
+            speak(chunk, help_audio=True)
+    finally:
+        with LOCK:
+            HELP_ACTIVE = False
+            STATE['help_playing'] = False
+    if HELP_CANCEL.is_set():
+        speak('Help cancelled.')
+
+
 def command(text):
     try:
         action, value = parse(text)
+    except UnrecognizedCommand:
+        say_help(unrecognized=True)
+        return
     except Exception:
         STATE['pending'] = None
         raise
+    if action == 'help':
+        say_help()
+        return
     if action == 'cancel':
         STATE['pending'] = None
         speak('Cancelled.')
@@ -362,6 +430,10 @@ def wheel_click():
     global BUSY
     with LOCK:
         STATE['last_activity']=time.time()
+        if HELP_ACTIVE:
+            HELP_CANCEL.set()
+            stop_help_player(HELP_PLAYER)
+            return
         pending = STATE['pending']
         if pending is not None and REC:
             CONFIRM_CAPTURE.set()
@@ -525,10 +597,10 @@ def recognize(confirmation=False,epoch=None):
         STATE['transcript'] = transcript
         STATE['recognition_backend'] = backend
         STATE['recognition_fallback'] = fallback
-        if epoch is not None and epoch != STATE.get('connection_epoch',0) and not UPDATES.action(STATE['transcript']):
+        if epoch is not None and epoch != STATE.get('connection_epoch',0) and not (UPDATES.action(STATE['transcript']) or is_help(STATE['transcript'])):
             STATE['pending']=None
             speak('Radio connection changed. Please repeat the command.')
-        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']) and not UPDATES.action(STATE['transcript']):
+        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']) and not UPDATES.action(STATE['transcript']) and not is_help(STATE['transcript']):
             model=STATE['transcript'].strip().rstrip('.')
             if model.lower()=='cancel':
                 command('cancel')
@@ -541,8 +613,19 @@ def recognize(confirmation=False,epoch=None):
                     prompt=prompt,expires=time.monotonic()+90)
                 auto_confirmation=True
         elif confirmation:
-            # Speech in this window may cancel, but can never approve a write.
-            command('cancel')
+            # Help and repeat are safe here. Speech can never approve a write.
+            try:
+                action, _ = parse(STATE['transcript'])
+            except UnrecognizedCommand:
+                command(STATE['transcript'])
+            except ValueError:
+                command('cancel')
+            else:
+                if action == 'repeat':
+                    command('repeat')
+                    auto_confirmation = STATE['pending'] is not None
+                else:
+                    command('help' if action == 'help' else 'cancel')
         else:
             previous = STATE['pending']
             command(STATE['transcript'])
@@ -564,6 +647,8 @@ def recognize(confirmation=False,epoch=None):
 PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>FTX-1 audio assistant</title>
 <style>body{font:22px system-ui;max-width:750px;margin:30px auto;padding:20px}button{font:inherit;padding:20px;margin:8px}#status{padding:20px;background:#eee}</style>
 <h1>FTX-1 audio assistant</h1><p>Live radio — confirmed setting changes.</p>
+<p>Say “help” or “list commands” for the complete spoken command guide. Unrecognized commands also read the guide.</p>
+<p>While help is speaking, click the wheel to stop it and hear “Help cancelled.”</p>
 <p>Say “update assistant” to check for assistant updates.</p>
 <p>Click the speakerphone wheel, wait for the tone, then speak. Recording finishes after 1.5 seconds of silence. Turn the wheel for volume. After a proposed change and its tone, click to confirm or say “cancel.” Silence for 1.5 seconds cancels. Wait for spoken prompts to finish before clicking.</p>
 <p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
