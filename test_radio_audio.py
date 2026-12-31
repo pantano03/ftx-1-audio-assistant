@@ -6,6 +6,7 @@ import sys
 import types
 sys.modules.setdefault('serial',types.SimpleNamespace(Serial=None))
 from radio_audio import RadioAudio
+from storage import save_json
 
 class Receiver:
     def __init__(self):
@@ -52,7 +53,7 @@ class RadioAudioTests(unittest.TestCase):
         self.assertEqual(self.receiver.gains,{'0':120,'1':45})
 
     def test_crash_recovery_and_replaced_radio(self):
-        self.audio._save(self.receiver())
+        save_json(self.journal,self.receiver())
         self.receiver.gains={'0':0,'1':0}
         self.receiver.port='radio-B'
         with self.assertRaises(ValueError):self.audio.recover()

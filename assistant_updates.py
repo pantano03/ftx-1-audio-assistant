@@ -42,6 +42,12 @@ def check():
 def install(identity):
     subprocess.run([sys.executable, str(HOME/'worker.py'), 'queue', '--id', identity],
                    capture_output=True, text=True, check=True, timeout=15)
+    # The worker keeps one result per release, so a repeated failure looks
+    # already announced. Forget that before retrying the same release.
+    try:
+        if json.loads((STATE/'result.json').read_text())['id'] == identity:
+            (STATE/'announced-id').unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError): pass
     subprocess.run(['/usr/bin/systemctl','--user','start','--no-block','ftx-assistant-updater.service'],
                    capture_output=True, text=True, check=True, timeout=10)
 

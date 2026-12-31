@@ -1,8 +1,8 @@
 """Temporary field-tuning settings with durable restoration. Never keys a radio."""
 import json
-import os
 import threading
 from pathlib import Path
+from storage import save_json, sync_directory
 
 # US amateur bands in the FTX-1's range. 60 meters is only the contiguous segment:
 # a shifted signal would miss the separate channels. License-class limits inside
@@ -28,18 +28,6 @@ class FieldTuning:
 
     @property
     def active(self):return self.path.exists()
-
-    def _sync(self):
-        fd=os.open(self.path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
-
-    def _save(self,record):
-        temporary=self.path.with_suffix('.tmp')
-        with temporary.open('w') as f:
-            os.chmod(temporary,0o600)
-            json.dump(record,f);f.flush();os.fsync(f.fileno())
-        temporary.replace(self.path);self._sync()
 
     def _load(self):
         try:r=json.loads(self.path.read_text())
@@ -109,14 +97,14 @@ class FieldTuning:
             current=self.read();self._guard(plan['identity'],current)
             if current!=plan['original']:raise ValueError('Radio settings changed. Please request field tuning again.')
             self._validate(plan['original']);self._validate(plan['target'])
-            self._save(plan)  # Durable BEFORE the first setting write.
+            save_json(self.path,plan)  # Durable BEFORE the first setting write.
             try:
                 # Lower power first; reassert it after mode changes in case the
                 # radio recalls a different per-mode power setting.
                 # Set frequency after mode so CW display/shift behavior cannot
                 # leave the final dial frequency different from the proposal.
                 actual=self._apply(plan['target'],current,plan['identity'],('power','mode','frequency','power'))
-                plan=dict(plan,phase='active');self._save(plan)
+                plan=dict(plan,phase='active');save_json(self.path,plan)
                 return actual
             except Exception as error:
                 raise ValueError('Field tuning setup was not verified. Original settings are saved. Say finish tuning to restore.') from error
@@ -127,11 +115,11 @@ class FieldTuning:
             if r!=plan['record']:raise ValueError('Saved tuning session changed. Please request finish tuning again.')
             current=self.read();self._guard(r['identity'],current)
             if current!=plan['current']:raise ValueError('Radio settings changed. Please request finish tuning again.')
-            r=dict(r,phase='restoring');self._save(r)
+            r=dict(r,phase='restoring');save_json(self.path,r)
             try:
                 # Restore operating frequency/mode before increasing power.
                 actual=self._apply(r['original'],current,r['identity'],('mode','frequency','power'))
             except Exception as error:
                 raise ValueError('Restoration was not verified. Original settings remain saved. Say finish tuning to try restoration again.') from error
-            self.path.unlink();self._sync()  # Remove only after ALL original settings match.
+            self.path.unlink();sync_directory(self.path.parent)  # Remove only after ALL original settings match.
             return actual

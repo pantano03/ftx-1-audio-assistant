@@ -1,9 +1,9 @@
 """Hardware-free transaction, recovery and RF-interlock checks."""
-import json,tempfile,unittest
+import tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 from field_tuning import FieldTuning
-import test_settings
+import test_settings  # noqa: F401 - installs the hardware-free harness
 import app,cat_radio as cat
 
 class FieldTests(unittest.TestCase):

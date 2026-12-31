@@ -5,19 +5,16 @@ device is never sent a collection of arbitrary CAT protocols.
 """
 import glob
 import json
-import os
 import re
 import threading
 import time
 from pathlib import Path
 import serial
 from cat_radio import SERIAL_LOCK
+from storage import save_json
 
 BAUDS = (38400,115200,19200,9600,4800)
 DRIVERS = {'ID0840;':dict(driver='ftx1',name='Yaesu F T X one')}
-ASCII_MODELS={'ftx1','ftx1f','ft710','ft891','ft991','ft991a','ft450','ft450d',
-              'ft950','ft2000','ftdx10','ftdx101','ftdx101d','ftdx101mp',
-              'ftdx1200','ftdx3000','ftdx5000','ftdx9000'}
 
 def inventory():
     devices={}
@@ -57,7 +54,7 @@ class Connections:
         self.online=None;self.next_scan=0;self.last_heartbeat=0;self.failures=0
         self.last_unknown=None;self.forced=set();self.attempts=0
         self.last_signature=None;self.signature_since=0
-        self.requested={}
+        self.requested={};self.unidentified=False;self.awaiting=None
         self.book={'profiles':{},'last':None}
         try:
             value=json.loads(path.read_text())
@@ -65,14 +62,7 @@ class Connections:
         except (OSError,ValueError,AttributeError):pass
 
     def _save(self):
-        temporary=self.path.with_suffix('.tmp')
-        with temporary.open('w') as out:
-            os.chmod(temporary,0o600)
-            json.dump(self.book,out);out.flush();os.fsync(out.fileno())
-        temporary.replace(self.path)
-        directory=os.open(self.path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(directory)
-        finally:os.close(directory)
+        save_json(self.path,self.book)
 
     def _offline(self,message):
         self.online=None;self.failures=0;self.next_scan=0;self.attempts=0
@@ -106,16 +96,19 @@ class Connections:
                 self.next_scan=0;self.attempts=0
             if not devices:
                 self.last_unknown=signature
+                if self.unidentified:
+                    # Otherwise ordinary commands keep being taken as a model name.
+                    self.unidentified=False;self.awaiting=None
+                    self.changed('removed',None,'Unidentified device disconnected.')
                 return
             if now<self.next_scan or self.busy():return
             self.next_scan=now+min(10,2**min(self.attempts,4))
             self.attempts+=1
             ports=sorted(devices,key=lambda p:(p!=self.book.get('last'),p not in self.book['profiles'],p))
-            unrecognized=[]
             for port in ports:
                 if self.busy():return
                 saved=self.book['profiles'].get(port,{})
-                hamlib=self.requested.get(port,saved if saved.get('driver')=='hamlib' else None)
+                hamlib=self.requested.get(port,saved if saved.get('driver')=='hamlib' and port not in self.forced else None)
                 if hamlib:
                     for rate in dict.fromkeys([hamlib.get('baud',0),*BAUDS]):
                         if self.busy():return
@@ -127,13 +120,13 @@ class Connections:
                             self.select(None)
                             continue
                         self.online=profile;self.failures=0;self.last_heartbeat=now
+                        self.unidentified=False;self.awaiting=None
                         self.book['profiles'][port]=profile;self.book['last']=port
                         self._save();self.last_unknown=signature
                         self.changed('connected',dict(profile,readings=readings),profile['name']+' connected.')
                         return
                     continue
                 if not (devices[port]['auto_probe'] or saved.get('driver') in ('ftx1','yaesu_ascii') or port in self.forced):
-                    unrecognized.append(port)
                     continue
                 rates=list(dict.fromkeys([saved.get('baud',38400),*BAUDS]))
                 remembered=saved.get('driver') in ('ftx1','yaesu_ascii')
@@ -161,16 +154,19 @@ class Connections:
                         self.select(None)
                         continue
                     self.online=profile;self.failures=0;self.last_heartbeat=now
+                    self.unidentified=False;self.awaiting=None
                     self.book['profiles'][port]=profile;self.book['last']=port
                     self._save()
                     self.last_unknown=signature
                     self.changed('connected',dict(profile,readings=readings),profile['name']+' connected.')
                     return
-                unrecognized.append(port)
             remembered_present=any(port in self.book['profiles'] for port in devices)
             grace=remembered_present and (self.attempts<3 or now-self.signature_since<3)
-            if signature!=self.last_unknown and not grace:
-                self.last_unknown=signature
+            if self.awaiting in devices:
+                self.awaiting=None;self.last_unknown=signature;self.unidentified=True
+                self.changed('unknown',None,'The radio did not answer. Check its power and cable, then say the manufacturer and model again.')
+            elif signature!=self.last_unknown and not grace:
+                self.last_unknown=signature;self.unidentified=True
                 self.changed('unknown',None,'New serial device detected. Radio not identified. Say the radio manufacturer and model.')
 
     def specify_model(self,text):
@@ -181,18 +177,20 @@ class Connections:
             if len(devices)!=1:return 'Please connect just one radio for setup.'
             port=next(iter(devices))
             if model in ('ftx1','ftx1f'):
-                self.forced.add(port)
+                self.forced.add(port);self.requested.pop(port,None)
             else:
                 from hamlib_adapter import find_model
                 found=find_model(text)
                 if found is None:return 'That model was not uniquely matched in the installed Hamlib list. Please say the manufacturer and full model number again.'
+                self.forced.discard(port)
                 self.requested[port]=dict(driver='hamlib',model_id=found['model_id'],
                     name=found['maker']+' '+found['model'],identification='hamlib:'+str(found['model_id']))
-            self.next_scan=0
+            self.next_scan=0;self.awaiting=port
             return 'Checking the radio.'
 
-    def run(self):
+    def run(self,scanned=None):
         while True:
             try:self.tick()
             except Exception as error:self.changed('error',None,str(error))
+            if scanned is not None:scanned.set()
             time.sleep(.5)

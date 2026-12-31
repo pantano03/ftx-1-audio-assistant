@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from hamlib_adapter import Hamlib, find_model, catalog
+from hamlib_adapter import Hamlib, find_model
 
 class HamlibTests(unittest.TestCase):
     def test_voice_model_matching_is_unique(self):

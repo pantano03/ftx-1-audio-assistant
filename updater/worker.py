@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess

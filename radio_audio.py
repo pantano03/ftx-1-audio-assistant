@@ -1,11 +1,11 @@
 """Nested receiver quiet periods, with durable recovery of original AF gains."""
 import json
-import os
 import threading
 import time
 from contextlib import contextmanager
 from functools import wraps
 from cat_radio import receiver_audio
+from storage import save_json, sync_directory
 
 class RadioAudio:
     def __init__(self,journal,report=print,timing=None):
@@ -14,19 +14,6 @@ class RadioAudio:
         self.lock=threading.RLock()
         self.depth=0
         self.timing=timing
-
-    def _save(self,value):
-        temporary=self.journal.with_suffix('.tmp')
-        with temporary.open('w') as out:
-            os.chmod(temporary,0o600)
-            json.dump(value,out);out.flush();os.fsync(out.fileno())
-        temporary.replace(self.journal)
-        self._sync_directory()
-
-    def _sync_directory(self):
-        fd=os.open(self.journal.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
 
     def recover(self):
         with self.lock:
@@ -44,7 +31,7 @@ class RadioAudio:
                      if current['gains'][key] == 0 and value != 0}
             if restore:receiver_audio(restore,expected_port=saved['port'])
             self.journal.unlink()
-            self._sync_directory()
+            sync_directory(self.journal.parent)
 
     @contextmanager
     def quiet(self):
@@ -59,7 +46,7 @@ class RadioAudio:
                     timings['read_seconds']=round(time.monotonic()-started,3)
                     to_mute={channel:0 for channel,gain in saved['gains'].items() if gain!=0}
                     started=time.monotonic()
-                    if to_mute:self._save(saved)  # Durable BEFORE the first volume write.
+                    if to_mute:save_json(self.journal,saved)  # Durable BEFORE the first volume write.
                     timings['save_seconds']=round(time.monotonic()-started,3)
                     started=time.monotonic()
                     if to_mute:receiver_audio(to_mute,expected_port=saved['port'])
