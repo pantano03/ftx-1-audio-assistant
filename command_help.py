@@ -28,6 +28,7 @@ COMMANDS = (
     ('start field tuning', 'start field tuning', 'Start field tuning, or start tuning, prepares low power C W tuning.'),
     ('finish tuning', 'finish tuning', 'Finish tuning, or finish field tuning, restores frequency, mode and power.'),
     ('read swr', 'read swr', 'Read S W R, or check S W R. This requires you to key manually with an antenna or dummy load connected.'),
+    ('signal report', 'signal report', 'Signal report reads the strength of the station being received, such as five nine.'),
     ('assistant_update', 'update assistant', 'Update, or update assistant, checks for assistant updates.'),
     ('shutdown', 'shutdown', 'Shutdown, or power off, shuts down the assistant.'),
     ('confirmations', 'disable confirmations',

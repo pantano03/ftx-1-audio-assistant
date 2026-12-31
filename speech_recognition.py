@@ -1,7 +1,7 @@
 """Choose Whisper encoder context without cutting off longer recordings."""
 PROMPT=('Amateur radio control. Commands: help, list commands, status, read frequency, read mode, read power, '
         'set frequency, set mode, set power, start field tuning, finish tuning, update assistant, '
-        'update, check for assistant updates, shutdown, disable confirmations, enable confirmations, cancel, repeat, read SWR. '
+        'update, check for assistant updates, shutdown, disable confirmations, enable confirmations, cancel, repeat, read SWR, signal report. '
         'Modes: upper sideband USB, lower sideband LSB, CW, FM, AM, '
         'data upper sideband DATA USB, data lower sideband DATA LSB, '
         'narrow FM, narrow AM, C4FM.')
