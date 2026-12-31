@@ -4,6 +4,23 @@ import os
 import threading
 from pathlib import Path
 
+# US amateur bands in the FTX-1's range. 60 meters is only the contiguous segment:
+# a shifted signal would miss the separate channels. License-class limits inside
+# a band are not modelled; the operator remains responsible for those.
+AMATEUR_BANDS=((1800000,2000000),(3500000,4000000),(5351500,5366500),(7000000,7300000),
+               (10100000,10150000),(14000000,14350000),(18068000,18168000),
+               (21000000,21450000),(24890000,24990000),(28000000,29700000),
+               (50000000,54000000),(144000000,148000000),(420000000,450000000))
+BAND_MARGIN=500  # Keep the CW signal itself inside the edge, not just the dial.
+
+def tuning_frequency(original,offset):
+    """Shift by offset, or the opposite way if that would leave the band."""
+    for low,high in AMATEUR_BANDS:
+        if low<=original<=high:
+            for shifted in (original+offset,original-offset):
+                if low+BAND_MARGIN<=shifted<=high-BAND_MARGIN:return shifted
+    raise ValueError('Field tuning cannot stay inside a U S amateur band from this frequency. Nothing was changed.')
+
 class FieldTuning:
     def __init__(self,path,read,validate,context,modes,lock=None):
         self.path=Path(path);self.read=read;self.validate=validate
@@ -62,7 +79,7 @@ class FieldTuning:
                 raise ValueError('Current power is below the verified CAT minimum. Field tuning will not increase it.')
             # Move away from the original SSB sideband, then switch to CW.
             offset=-5000 if 'upper' in original['mode'] else 5000
-            target['frequency']+=offset
+            target['frequency']=tuning_frequency(original['frequency'],offset)
             target['mode']=self.modes['3']
             self._validate(target)
             return dict(version=1,identity=identity,original=original,target=target,phase='starting')

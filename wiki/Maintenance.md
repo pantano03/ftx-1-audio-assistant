@@ -16,6 +16,6 @@ Version 1.0.0 requires update assistant; the single word update is supported fro
 
 Provisioned units check Linux packages daily around 03:00 and assistant releases around 03:30, with a small scheduling variation. Linux package installation is scheduled for Sunday around 04:00 while idle. Times use the configured device timezone, currently America/Los_Angeles on the provisioned units. Missed persistent jobs can run after the next startup.
 
-Assistant application releases are not installed automatically: approve one by voice request and wheel confirmation. Linux maintenance does not reboot automatically. A required reboot is deferred; use shutdown and restart at a convenient time. If the assistant is busy with maintenance, wait before giving another command.
+Assistant application releases are not installed automatically: approve one by voice request and wheel confirmation. Linux maintenance does not reboot automatically. A required reboot is deferred; use shutdown and restart at a convenient time. If you click the wheel while maintenance has the assistant, it says so; try again later.
 
 Application releases do not flash the radio, upgrade its firmware, provision an OS image, or replace the tested speech models and native runtime. Publisher and recovery details are in [signed application updates](Updates).

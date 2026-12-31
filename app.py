@@ -41,6 +41,11 @@ LOCK = threading.RLock()
 REC = None
 BUSY = False
 MAINTENANCE = False
+MAINTENANCE_UNTIL = 0
+MAINTENANCE_SPEAKING = False
+# A killed job never releases its hold. These exceed the systemd limits of the
+# weekly package job (45 minutes) and the update worker (3 minutes).
+MAINTENANCE_SECONDS = {'/maintenance/acquire':50*60,'/maintenance/update-acquire':5*60}
 SHUTTING_DOWN = False
 VOLUME_NOTICE = None
 CONNECTION_NOTICES = deque(maxlen=8)
@@ -67,21 +72,49 @@ SWR_SCALE = ((12, 1.0), (39, 1.35), (65, 1.5), (89, 2.0), (242, 5.0))
 def parse_shutdown(text):
     return re.sub(r'\s+',' ',re.sub(r'[.!?;,]','',text.lower())).strip() in SHUTDOWN_PHRASES
 
-def whole(text):
-    if text.isdigit():
+def single_digits(parts):
+    """Join individually spoken digits, as words or numerals; None if any is not one."""
+    if parts and all(re.fullmatch('[0-9]', p) or ONES.get(p, 10) < 10 for p in parts):
+        return ''.join(p if p.isdigit() else str(ONES[p]) for p in parts)
+    return None
+
+def below_hundred(parts):
+    if len(parts) == 1 and parts[0] in ONES:
+        return ONES[parts[0]]
+    if parts and parts[0] in TENS and (len(parts) == 1 or len(parts) == 2 and 0 < ONES.get(parts[1], 0) < 10):
+        return TENS[parts[0]] + (ONES[parts[1]] if len(parts) == 2 else 0)
+    return None
+
+def whole(text, error='Please repeat the frequency using individual digits after point.'):
+    if re.fullmatch('[0-9]+', text):
         return text
     parts = text.split()
-    if all(p in ONES and ONES[p] < 10 for p in parts):
-        return ''.join(str(ONES[p]) for p in parts)
-    if len(parts) == 1 and parts[0] in ONES:
-        return str(ONES[parts[0]])
-    if parts and parts[0] in TENS and (len(parts) == 1 or len(parts) == 2 and parts[1] in ONES and 0 < ONES[parts[1]] < 10):
-        return str(TENS[parts[0]] + (ONES[parts[1]] if len(parts) == 2 else 0))
-    raise ValueError('Please repeat the frequency using individual digits after point.')
+    digits = single_digits(parts)
+    if digits is not None:
+        return digits
+    value = below_hundred(parts)
+    if value is not None:
+        return str(value)
+    hundreds = 1 if parts[0] == 'a' and parts[1:2] == ['hundred'] else ONES.get(parts[0], 0) if parts else 0
+    if 0 < hundreds < 10 and len(parts) > 1:
+        rest = parts[1:]
+        if rest[0] == 'hundred':  # "one hundred (and) forty six"
+            rest = rest[2:] if rest[1:2] == ['and'] and len(rest) > 2 else rest[1:]
+            if not rest:
+                return str(hundreds * 100)
+            value = below_hundred(rest)
+        else:  # "one forty six" means 146.
+            value = below_hundred(rest)
+        if value:
+            return str(hundreds * 100 + value)
+    raise ValueError(error)
 
 def parse(text):
     text = re.sub(r'[!?;,]', '', text.lower()).strip().rstrip('.')
     text = re.sub(r'\s+', ' ', text)
+    text = re.sub(r'(?<=[a-z])-(?=[a-z])', ' ', text)  # "twenty-one"
+    text = re.sub(r'(?<=[0-9])(?=(?:mhz|khz|hz|megahertz|kilohertz|hertz|watts?|w)\b)', ' ', text)
+    text = re.sub(r'^(?:set|change)(?: the)? (frequency|power)(?: to)? ', r'set \1 to ', text)
     if is_help(text):
         return 'help', None
     if UPDATES.action(text):
@@ -104,11 +137,11 @@ def parse(text):
         return text, None
     selected_mode=mode_command(text)
     if selected_mode is not None:return selected_mode
-    power_match = re.fullmatch(r'set power(?: to)? (.+?)(?: watts?)?', text)
+    power_match = re.fullmatch(r'set power(?: to)? (.+?)(?: (?:watts?|w))?', text)
     if power_match:
-        return 'set power', int(whole(power_match[1]))
+        return 'set power', int(whole(power_match[1], 'Please repeat the power as a whole number of watts.'))
     # Unrecognized speech must never fall through to numeric-setting prompts.
-    numeric_words = set(ONES) | set(TENS) | {'point', 'megahertz', 'mhz', 'kilohertz', 'khz', 'hertz', 'hz'}
+    numeric_words = set(ONES) | set(TENS) | {'hundred', 'point', 'megahertz', 'mhz', 'kilohertz', 'khz', 'hertz', 'hz'}
     if not text.startswith(('set frequency ',)) and any(
             token not in numeric_words and not re.fullmatch(r'\d+(?:\.\d+)?', token)
             for token in text.split()):
@@ -125,10 +158,9 @@ def parse(text):
     if len(pieces) == 2:
         fraction = pieces[1]
         if not fraction.isdigit():
-            tokens = fraction.split()
-            if not tokens or any(t not in ONES or ONES[t] > 9 for t in tokens):
+            fraction = single_digits(fraction.split())
+            if fraction is None:
                 raise ValueError('Please use individual digits after point.')
-            fraction = ''.join(str(ONES[t]) for t in tokens)
     value = Decimal(integer + ('.' + fraction if fraction else ''))
     hz = value * (1000 if unit in ('khz', 'kilohertz') else 1 if unit in ('hz', 'hertz') else 1000000)
     if hz != int(hz) or not 1 <= hz < 100_000_000_000:
@@ -416,6 +448,38 @@ def shutdown_system():
         speak('Shutdown failed. The system is still on.')
         print(repr(error),flush=True)
 
+def confirm_pending():
+    """Apply a clicked proposal. Every failure must be heard, never only logged."""
+    try:
+        command('confirm')
+    except Exception as error:
+        STATE['pending'] = None
+        print(repr(error),flush=True)
+        speak(str(error) if isinstance(error,ValueError) else
+              'Could not complete the command. Please read the current setting before trying again.')
+
+def end_maintenance():
+    """Release the idle hold; a wheel reply still playing keeps the audio busy."""
+    global BUSY, MAINTENANCE
+    with LOCK:
+        if MAINTENANCE:
+            MAINTENANCE = False
+            BUSY = MAINTENANCE_SPEAKING or SHUTTING_DOWN
+
+def expire_maintenance(now):
+    with LOCK:
+        if MAINTENANCE and now >= MAINTENANCE_UNTIL:
+            print('Maintenance hold expired without being released',flush=True)
+            end_maintenance()
+
+def announce_maintenance():
+    global BUSY, MAINTENANCE_SPEAKING
+    try: speak('Maintenance is in progress. Please try again later.')
+    finally:
+        with LOCK:
+            MAINTENANCE_SPEAKING = False
+            BUSY = MAINTENANCE or SHUTTING_DOWN
+
 def start_listening(confirmation=False):
     global BUSY, REC
     with LOCK:
@@ -432,12 +496,18 @@ def start_listening(confirmation=False):
     return True
 
 def wheel_click():
-    global BUSY
+    global BUSY, MAINTENANCE_SPEAKING
+    expire_maintenance(time.monotonic())
     with LOCK:
         STATE['last_activity']=time.time()
         if HELP_ACTIVE:
             HELP_CANCEL.set()
             stop_help_player(HELP_PLAYER)
+            return
+        if MAINTENANCE:
+            if not MAINTENANCE_SPEAKING:
+                MAINTENANCE_SPEAKING = True
+                threading.Thread(target=announce_maintenance,daemon=True).start()
             return
         pending = STATE['pending']
         if pending is not None and REC:
@@ -452,10 +522,7 @@ def wheel_click():
         return
     def apply_pending():
         global BUSY
-        try: command('confirm')
-        except Exception as error:
-            STATE['pending'] = None
-            speak(str(error))
+        try: confirm_pending()
         finally:
             with LOCK: BUSY = SHUTTING_DOWN
     threading.Thread(target=apply_pending,daemon=True).start()
@@ -476,7 +543,7 @@ def record_command(confirmation=False,epoch=None):
                          timing=lambda value:STATE['listen_timing'].update(value))
         with LOCK: REC = None
         if confirmation and CONFIRM_CAPTURE.is_set() and not CANCEL_CAPTURE.is_set():
-            command('confirm')
+            confirm_pending()
         elif result == 'complete':
             cue(AUDIO,700)
             recognizing = True
@@ -562,6 +629,7 @@ def claim_volume_notice(now):
 def announce_volume_changes():
     global BUSY
     while True:
+        expire_maintenance(time.monotonic())
         notice=None
         with LOCK:
             if not BUSY and CONNECTION_NOTICES:
@@ -676,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        global BUSY, MAINTENANCE
+        global BUSY, MAINTENANCE, MAINTENANCE_UNTIL
         if self.path=='/updates/notice':
             if self.client_address[0]!='127.0.0.1':
                 self.send_error(403);return
@@ -692,11 +760,12 @@ class Handler(BaseHTTPRequestHandler):
                     if BUSY or STATE['pending'] is not None or TUNING.active or (self.path=='/maintenance/acquire' and time.time()-STATE['last_activity']<300):
                         self.send_error(409,'Assistant is in use.');return
                     MAINTENANCE=True;BUSY=True
-                elif self.path=='/maintenance/release':MAINTENANCE=False;BUSY=False
+                    MAINTENANCE_UNTIL=time.monotonic()+MAINTENANCE_SECONDS[self.path]
+                elif self.path=='/maintenance/release':end_maintenance()
                 else:self.send_error(404);return
             try:RADIO_AUDIO.recover()
             except Exception:
-                with LOCK:MAINTENANCE=False;BUSY=False
+                end_maintenance()
                 self.send_error(409,'Receiver audio recovery is pending.');return
             self.send_response(204);self.end_headers();return
         if self.path == '/start':
