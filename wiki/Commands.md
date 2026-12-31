@@ -19,6 +19,7 @@ Say **help**, **list commands**, or **what can I say** to hear the complete guid
 | `start field tuning` | Start field tuning, or start tuning, prepares low power C W tuning. |
 | `finish tuning` | Finish tuning, or finish field tuning, restores frequency, mode and power. |
 | `read swr` | Read S W R, or check S W R. This requires you to key manually with an antenna or dummy load connected. |
+| `signal report` | Signal report reads the strength of the station being received, such as five nine. |
 | `update assistant` | Update, or update assistant, checks for assistant updates. |
 | `shutdown` | Shutdown, or power off, shuts down the assistant. |
 | `disable confirmations` | Disable confirmations makes radio changes without asking. Enable confirmations asks again. |
@@ -32,6 +33,12 @@ Read commands also accept current frequency, read the frequency, tell me the fre
 ## Mode choices
 
 upper sideband, lower sideband, C W upper, C W lower, F M, A M, data upper sideband, data lower sideband, narrow F M, narrow A M, data F M, narrow data F M, C four F M digital narrow, C four F M voice wide. Supported choices and setting limits depend on the connected radio. USB/LSB and acronym aliases are accepted.
+
+## Signal report
+
+Say **signal report** while the other station is transmitting. The assistant watches the main receiver's S-meter for about two seconds after it recognizes the command, takes the strongest reading, and answers like **“Received five nine.”** If the meter shows nothing, it says “No signal on the meter.”
+
+Only the second number is measured. A radio cannot measure readability, so the first number is always five; lower it yourself if the station is hard to copy. Anything above S9 is reported as five nine. The meter also shows noise and interference, so a noisy band gives a reading even with no station present. The scale comes from Hamlib's FTX-1 table and is approximate. This command requires the verified FTX-1 profile.
 
 ## Confirming or cancelling
 

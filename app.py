@@ -13,7 +13,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from piper import PiperVoice
-from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sample, tuning_context, SERIAL_LOCK
+from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sample, signal_sample, tuning_context, SERIAL_LOCK
 from field_tuning import FieldTuning
 from audio_controls import capture, cue, watch_controls
 from voice_activity import warm_detector
@@ -68,6 +68,9 @@ SHUTDOWN_PHRASES={'shutdown','shut down','shut down the assistant','shutdown the
 # Hamlib's FTX-1 table uses Yaesu defaults pending hardware calibration.
 # https://github.com/Hamlib/Hamlib/blob/master/rigs/yaesu/ftx1/ftx1.h
 SWR_SCALE = ((12, 1.0), (39, 1.35), (65, 1.5), (89, 2.0), (242, 5.0))
+# Raw S-meter value at S0 through S9, from the same Hamlib table (FTX1_STR_CAL).
+S_UNITS = (0, 12, 27, 40, 55, 65, 80, 95, 112, 130)
+SIGNAL_SECONDS = 2  # Long enough to catch a voice peak between words.
 
 def parse_shutdown(text):
     return re.sub(r'\s+',' ',re.sub(r'[.!?;,]','',text.lower())).strip() in SHUTDOWN_PHRASES
@@ -135,6 +138,8 @@ def parse(text):
         return ('start field tuning' if text.startswith('start') else 'finish tuning'),None
     if re.fullmatch(r'(?:(?:read|check)(?: the)? )?s[. ]*w[. ]*r', text):
         return 'read swr', None
+    if re.fullmatch(r"(?:(?:read|give me|what is|what's)(?: the| a| my)? )?signal report", text):
+        return 'signal report', None
     aliases = {}
     for parameter in ('frequency', 'mode', 'power'):
         for phrase in (parameter, 'current ' + parameter, 'read ' + parameter,
@@ -202,6 +207,33 @@ def swr_description(raw):
             ratio = low_ratio + (high_ratio - low_ratio) * (max(raw, low) - low) / (high - low)
             break
     return f'Estimated S W R, {ratio:.1f} to one.'
+
+def signal_description(raw):
+    """Readability is always given as five; only strength comes from the radio."""
+    strength = min(range(len(S_UNITS)), key=lambda unit: abs(S_UNITS[unit] - raw))
+    if strength == 0:
+        return 'No signal on the meter.'
+    digits = {value: word for word, value in ONES.items()}
+    return f'Received five {digits[strength]}.'
+
+def read_signal():
+    """Report the strongest reading over a short window; speech peaks come and go."""
+    port = STATE.get('radio_port')
+    STATE['signal_raw'] = None
+    STATE['status'] = 'Reading signal strength'
+    peak = 0
+    deadline = time.monotonic() + SIGNAL_SECONDS
+    while True:
+        raw = signal_sample(port)
+        if raw is None:
+            speak('Release the key, then ask for the signal report again.')
+            return
+        peak = max(peak, raw)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(.05)
+    STATE['signal_raw'] = peak
+    speak(signal_description(peak))
 
 def read_swr():
     port = STATE.get('radio_port')
@@ -405,6 +437,9 @@ def command(text):
         return
     if action == 'read swr':
         read_swr()
+        return
+    if action == 'signal report':
+        read_signal()
         return
     if action in ('status', 'read frequency', 'read mode', 'read power'):
         readings = snapshot()
@@ -762,6 +797,7 @@ PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=de
 <p>Click the speakerphone wheel, wait for the tone, then speak. Recording finishes after 1.5 seconds of silence. Turn the wheel for volume. After a proposed change and its tone, click to confirm or say “cancel.” Silence for 1.5 seconds cancels. Wait for spoken prompts to finish before clicking.</p>
 <p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
 <p>With an antenna or dummy load connected, say “read SWR.” After the prompt, key the FTX-1 briefly and release to hear the estimate.</p>
+<p>While a station is transmitting, say “signal report” to hear its strength on the S-meter, such as “Received five nine.”</p>
 <p>Say “start field tuning” for temporary CW and minimum CAT power. Say “finish tuning” to restore the saved frequency, mode and power. Confirm each proposal with the wheel. Keying remains manual.</p>
 <p>Say “disable confirmations” to make frequency, mode, power and tuning changes without asking, or “enable confirmations” to be asked again. Updates and shutdown always ask.</p>
 <button onclick="send('start')">Listen</button><button onclick="send('cancel')">Cancel</button>

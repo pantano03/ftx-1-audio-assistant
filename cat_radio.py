@@ -65,7 +65,7 @@ def serialized(function):
 
 def read_reply(connection,command,pattern,timeout=.35,attempts=2):
     """Retry only read-only queries, including partially delivered USB frames."""
-    if command not in ('ID;','FA;','MD0;','PC;','AG0;','AG1;','TX;','ST;','FT;','RM5;','RM6;'):
+    if command not in ('ID;','FA;','MD0;','PC;','AG0;','AG1;','TX;','ST;','FT;','RM5;','RM6;','SM0;'):
         raise ValueError('Unsupported query')
     for attempt in range(attempts):
         connection.reset_input_buffer()
@@ -182,6 +182,24 @@ def swr_sample(expected_port):
         raw = meter(6) if meter(5) > 0 else None
         tx = read_reply(connection, 'TX;', r'TX([012])')[1]
         return tx != '0', raw if tx == '2' else None
+    finally:
+        release_native(connection)
+
+@serialized
+def signal_sample(expected_port):
+    """Read the MAIN receiver's S-meter (0-255); None if the radio is transmitting."""
+    if ACTIVE_PROFILE.get('driver') != 'ftx1' or ACTIVE_PROFILE.get('identification') != 'ID0840;':
+        raise ValueError('Signal reports are available for the F T X one.')
+    if not expected_port or selected_ports() != [expected_port]:
+        raise ValueError('Radio connection unavailable or changed.')
+    connection = native_connection(expected_port)
+    try:
+        read_reply(connection, 'ID;', r'ID0840')
+        raw = int(read_reply(connection, 'SM0;', r'SM0(\d{3})')[1])
+        if raw > 255:
+            raise ValueError('Radio returned an invalid meter reading.')
+        # Checked after the meter, so a reading taken while keying is discarded.
+        return raw if read_reply(connection, 'TX;', r'TX([012])')[1] == '0' else None
     finally:
         release_native(connection)
 
