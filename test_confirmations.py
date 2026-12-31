@@ -6,7 +6,6 @@ from unittest.mock import Mock, patch
 
 import test_settings  # Hardware-free harness; must precede the application.
 import app
-import cat_radio as cat
 from command_help import UnrecognizedCommand
 import test_help
 
