@@ -20,6 +20,7 @@ Say **help**, **list commands**, or **what can I say** to hear the complete guid
 | `finish tuning` | Finish tuning, or finish field tuning, restores frequency, mode and power. |
 | `read swr` | Read S W R, or check S W R. This requires you to key manually with an antenna or dummy load connected. |
 | `signal report` | Signal report reads the strength of the station being received, such as five nine. |
+| `zero in` | Zero in corrects tuning by ear. On sideband and A M it moves to the nearest whole kilohertz. On C W the radio tunes to the signal being received. |
 | `update assistant` | Update, or update assistant, checks for assistant updates. |
 | `shutdown` | Shutdown, or power off, shuts down the assistant. |
 | `disable confirmations` | Disable confirmations makes radio changes without asking. Enable confirmations asks again. |
@@ -40,13 +41,23 @@ Say **signal report** while the other station is transmitting. The assistant wat
 
 Only the second number is measured. A radio cannot measure readability, so the first number is always five; lower it yourself if the station is hard to copy. Anything above S9 is reported as five nine. The meter also shows noise and interference, so a noisy band gives a reading even with no station present. The scale comes from Hamlib's FTX-1 table and is approximate. This command requires the verified FTX-1 profile.
 
+## Zero in
+
+Tune by ear, then say **zero in**.
+
+**Sideband and AM:** the assistant moves to the nearest whole kilohertz, so 14.239.3 becomes 14.239. It does not listen to the station; it assumes the station is on a whole kilohertz, as most voice stations are. It will be wrong if the station is between kilohertz, or if you were tuned more than half a kilohertz off. Listen to the frequency it announces, and if the voice sounds worse, say the frequency you want. Exactly halfway, such as 14.239.5, it changes nothing and asks you to say the frequency. It also changes nothing between 5.330 and 5.407 MHz, because 60 meter channels are often set to a half kilohertz.
+
+**CW:** the assistant uses the FTX-1's own automatic zero-in, which tunes to the signal actually being received. Get close by ear first, and use it while the station is sending. If the frequency did not move, it says so. This requires the verified FTX-1 profile and works on the main receiver.
+
+Other modes are left alone. Zero in changes the radio, so it asks for a click unless confirmations are disabled. If the receive clarifier is on, turn it off first; it shifts what you hear away from the frequency shown.
+
 ## Confirming or cancelling
 
 A quick wheel click confirms a proposed setting, tuning operation, shutdown or update. Saying “confirm” never authorizes a change. Say “cancel” or remain silent to cancel. Say “repeat” to hear a pending proposal again and continue waiting for a click. Asking for help or giving an unrecognized command clears that proposal. Turn the wheel for speaker volume.
 
 ## Turning confirmations off
 
-Say **disable confirmations** and changes to frequency, mode and power, and starting or finishing field tuning, are made as soon as they are recognized. The assistant still checks the radio afterwards and says what it set, so listen to the reply: a misheard number is applied, not proposed. Shutdown, assistant updates and choosing a radio model always need a click. Say **enable confirmations** to be asked again. **Turn confirmations off** and **turn confirmations on** also work. The choice is remembered across restarts, and the assistant says “Confirmations are disabled” when it starts that way. Confirmations are on until you disable them.
+Say **disable confirmations** and changes to frequency, mode and power, zero in, and starting or finishing field tuning, are made as soon as they are recognized. The assistant still checks the radio afterwards and says what it set, so listen to the reply: a misheard number is applied, not proposed. Shutdown, assistant updates and choosing a radio model always need a click. Say **enable confirmations** to be asked again. **Turn confirmations off** and **turn confirmations on** also work. The choice is remembered across restarts, and the assistant says “Confirmations are disabled” when it starts that way. Confirmations are on until you disable them.
 
 If automatic identification asks for a radio model, say its manufacturer and model and click to confirm. Help remains available during identification. Frequency-only speech is accepted, with megahertz assumed; explicit kilohertz and hertz are also accepted.
 

@@ -33,7 +33,7 @@ class HelpTests(unittest.TestCase):
     def test_catalogue_examples_match_every_supported_command_type(self):
         expected = {'help', 'status', 'read frequency', 'read mode', 'read power',
                     'set frequency', 'set mode', 'set power', 'start field tuning',
-                    'finish tuning', 'read swr', 'signal report', 'assistant_update', 'shutdown', 'confirmations',
+                    'finish tuning', 'read swr', 'signal report', 'zero in', 'assistant_update', 'shutdown', 'confirmations',
                     'repeat', 'cancel'}
         self.assertEqual({action for action, _, _ in COMMANDS}, expected)
         for action, example, _ in COMMANDS:
