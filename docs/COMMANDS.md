@@ -21,6 +21,7 @@ Say **help**, **list commands**, or **what can I say** to hear the complete guid
 | `read swr` | Read S W R, or check S W R. This requires you to key manually with an antenna or dummy load connected. |
 | `update assistant` | Update, or update assistant, checks for assistant updates. |
 | `shutdown` | Shutdown, or power off, shuts down the assistant. |
+| `disable confirmations` | Disable confirmations makes radio changes without asking. Enable confirmations asks again. |
 | `repeat` | Repeat reads a pending proposal again. |
 | `cancel` | Cancel cancels a pending proposal. |
 
@@ -35,6 +36,10 @@ upper sideband, lower sideband, C W upper, C W lower, F M, A M, data upper sideb
 ## Confirming or cancelling
 
 A quick wheel click confirms a proposed setting, tuning operation, shutdown or update. Saying “confirm” never authorizes a change. Say “cancel” or remain silent to cancel. Say “repeat” to hear a pending proposal again and continue waiting for a click. Asking for help or giving an unrecognized command clears that proposal. Turn the wheel for speaker volume.
+
+## Turning confirmations off
+
+Say **disable confirmations** and changes to frequency, mode and power, and starting or finishing field tuning, are made as soon as they are recognized. The assistant still checks the radio afterwards and says what it set, so listen to the reply: a misheard number is applied, not proposed. Shutdown, assistant updates and choosing a radio model always need a click. Say **enable confirmations** to be asked again. **Turn confirmations off** and **turn confirmations on** also work. The choice is remembered across restarts, and the assistant says “Confirmations are disabled” when it starts that way. Confirmations are on until you disable them.
 
 If automatic identification asks for a radio model, say its manufacturer and model and click to confirm. Help remains available during identification. Frequency-only speech is accepted, with megahertz assumed; explicit kilohertz and hertz are also accepted.
 
