@@ -30,6 +30,8 @@ COMMANDS = (
     ('read swr', 'read swr', 'Read S W R, or check S W R. This requires you to key manually with an antenna or dummy load connected.'),
     ('assistant_update', 'update assistant', 'Update, or update assistant, checks for assistant updates.'),
     ('shutdown', 'shutdown', 'Shutdown, or power off, shuts down the assistant.'),
+    ('confirmations', 'disable confirmations',
+     'Disable confirmations makes radio changes without asking. Enable confirmations asks again.'),
     ('repeat', 'repeat', 'Repeat reads a pending proposal again.'),
     ('cancel', 'cancel', 'Cancel cancels a pending proposal.'),
 )
@@ -58,7 +60,7 @@ def spoken_help(unrecognized=False):
         'Available modes and setting limits depend on the radio.',
         ' '.join(texts[8:11]),
         ' '.join(texts[11:]),
-        'Briefly click the wheel to confirm a proposed change. Saying confirm does not approve a change. '
+        'Unless confirmations are disabled, briefly click the wheel to confirm a proposed change. Updates and shutdown always need a click. Saying confirm does not approve a change. '
         'Say cancel or remain silent to cancel. Turn the wheel for speaker volume. '
         'If asked to identify a radio, say its manufacturer and model, then click to confirm.',
     )

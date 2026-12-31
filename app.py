@@ -31,7 +31,7 @@ from speech_stream import confirmation_question, prefetched_sentences
 ROOT = Path(__file__).resolve().parent
 TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_context,MODES,SERIAL_LOCK)
 AUDIO = 'plughw:CARD=P10S,DEV=0'
-STATE = dict(frequency=None, mode=None, power=None, radio_connected=False,pending=None,
+STATE = dict(frequency=None, mode=None, power=None, radio_connected=False,pending=None,confirmations=True,
              status='Loading voice', transcript='', seconds=None,last_activity=time.time())
 STATE['assistant_version'] = UPDATES.installed_version(ROOT)
 RADIO_AUDIO = RadioAudio(ROOT / '.receiver-audio-recovery.json',
@@ -71,6 +71,13 @@ SWR_SCALE = ((12, 1.0), (39, 1.35), (65, 1.5), (89, 2.0), (242, 5.0))
 
 def parse_shutdown(text):
     return re.sub(r'\s+',' ',re.sub(r'[.!?;,]','',text.lower())).strip() in SHUTDOWN_PHRASES
+
+def parse_confirmations(text):
+    """True to enable, False to disable, None if it is another command."""
+    text = ' '.join(re.sub(r'[.!?;,]', '', text.lower()).split())
+    match = (re.fullmatch(r'(enabled?|disabled?|turn on|turn off)(?: the)? confirmations?', text) or
+             re.fullmatch(r'turn(?: the)? confirmations? (on|off)', text))
+    return None if match is None else match[1].startswith('enable') or match[1].endswith('on')
 
 def single_digits(parts):
     """Join individually spoken digits, as words or numerals; None if any is not one."""
@@ -121,6 +128,9 @@ def parse(text):
         return 'assistant_update', None
     if parse_shutdown(text):
         return 'shutdown',None
+    confirmations = parse_confirmations(text)
+    if confirmations is not None:
+        return 'confirmations', confirmations
     if text in ('start field tuning','start tuning','finish tuning','finish field tuning'):
         return ('start field tuning' if text.startswith('start') else 'finish tuning'),None
     if re.fullmatch(r'(?:(?:read|check)(?: the)? )?s[. ]*w[. ]*r', text):
@@ -356,21 +366,14 @@ def command(text):
             UPDATES.install(pending['update_id'])
             STATE['status']='Installing assistant update'
             return
-        if pending['action'] in ('field_start','field_finish'):
-            try:
-                readings=(TUNING.start(pending['plan']) if pending['action']=='field_start'
-                          else TUNING.finish(pending['plan']))
-                STATE.update(readings)
-                speak(('Field tuning ready. C W. ' + str(readings['power']) + ' watts. ' + frequency(readings['frequency']) + '.')
-                      if pending['action']=='field_start' else 'Original frequency, mode and power restored.')
-            finally:STATE['field_tuning_active']=TUNING.active
-            return
-        readings = snapshot((pending['action'], pending['value']), pending['baseline'])
-        STATE.update(readings)
-        speak('Verified. ' + setting_description(pending['action'], pending['value']) + '.')
+        apply_change(pending)
         return
     # Any new command supersedes the previous proposal.
     STATE['pending'] = None
+    if action=='confirmations':
+        set_confirmations(value)
+        speak('Confirmations enabled.' if value else 'Confirmations disabled. Radio changes will be made without asking.')
+        return
     if action=='assistant_update':
         if TUNING.active:
             raise ValueError('Finish tuning before updating the assistant.')
@@ -388,9 +391,8 @@ def command(text):
         plan=TUNING.plan_start() if action=='start field tuning' else TUNING.plan_finish()
         settings=plan['target'] if action=='start field tuning' else plan['record']['original']
         prompt=confirmation_question(('Field tuning at ' if action=='start field tuning' else 'Restore ')+frequency(settings['frequency'])+', '+settings['mode']+', '+str(settings['power'])+' watts')
-        speak(prompt)
-        STATE['pending']=dict(action='field_start' if action=='start field tuning' else 'field_finish',
-                              plan=plan,prompt=prompt,expires=time.monotonic()+90)
+        propose_change(dict(action='field_start' if action=='start field tuning' else 'field_finish',
+                            plan=plan,prompt=prompt))
         return
     if action=='shutdown':
         if not system_power.available():
@@ -418,9 +420,33 @@ def command(text):
         baseline = snapshot()
         setting_frame(parameter, value, baseline)  # Validate before asking for confirmation.
         prompt = confirmation_question('Set ' + setting_description(parameter, value))
-        speak(prompt)
-        STATE['pending'] = dict(action=parameter, value=value, baseline=baseline,
-                                expires=time.monotonic() + 90, prompt=prompt)
+        propose_change(dict(action=parameter, value=value, baseline=baseline, prompt=prompt))
+
+def propose_change(change):
+    """Ask for a click, or apply at once if the operator disabled confirmations.
+
+    Only radio changes come here. Updates, shutdown and radio identification
+    always wait for a click.
+    """
+    if not STATE['confirmations']:
+        apply_change(change)
+        return
+    speak(change['prompt'])
+    STATE['pending'] = dict(change, expires=time.monotonic() + 90)
+
+def apply_change(change):
+    if change['action'] in ('field_start','field_finish'):
+        try:
+            readings=(TUNING.start(change['plan']) if change['action']=='field_start'
+                      else TUNING.finish(change['plan']))
+            STATE.update(readings)
+            speak(('Field tuning ready. C W. ' + str(readings['power']) + ' watts. ' + frequency(readings['frequency']) + '.')
+                  if change['action']=='field_start' else 'Original frequency, mode and power restored.')
+        finally:STATE['field_tuning_active']=TUNING.active
+        return
+    readings = snapshot((change['action'], change['value']), change['baseline'])
+    STATE.update(readings)
+    speak('Verified. ' + setting_description(change['action'], change['value']) + '.')
 
 def setting_description(parameter, value):
     if parameter == 'frequency':
@@ -589,19 +615,35 @@ def adjust_volume(direction):
     raw = max(0,min(4096,int(match[1]) + direction*128))
     subprocess.run(['amixer','-q','-c','P10S','sset','PCM',str(raw),'unmute'],check=True,timeout=3)
     STATE['volume_raw'] = raw
-    # Persist the wheel setting across application restarts and reboots.
-    target = ROOT / '.speaker-volume'
+    save_preference('.speaker-volume', str(raw))
+    with LOCK:
+        VOLUME_NOTICE = (direction, time.monotonic())
+
+def save_preference(name, text):
+    """Persist an operator setting across application restarts and reboots."""
+    target = ROOT / name
     temporary = target.with_suffix('.tmp')
     with temporary.open('w') as saved:
-        saved.write(str(raw))
+        saved.write(text)
         saved.flush()
         os.fsync(saved.fileno())
     temporary.replace(target)
     directory = os.open(ROOT,os.O_RDONLY | os.O_DIRECTORY)
     try: os.fsync(directory)
     finally: os.close(directory)
-    with LOCK:
-        VOLUME_NOTICE = (direction, time.monotonic())
+
+def set_confirmations(enabled):
+    # If saving fails, this session is left asking rather than not asking.
+    STATE['confirmations'] = True
+    save_preference('.confirmations', 'on' if enabled else 'off')
+    STATE['confirmations'] = enabled
+
+def restore_confirmations():
+    """Only an explicit saved "off" disables them; anything else keeps asking."""
+    try:
+        STATE['confirmations'] = (ROOT / '.confirmations').read_text().strip() != 'off'
+    except (OSError, UnicodeError):
+        STATE['confirmations'] = True
 
 def restore_volume():
     saved = ROOT / '.speaker-volume'
@@ -673,7 +715,7 @@ def recognize(confirmation=False,epoch=None):
         if epoch is not None and epoch != STATE.get('connection_epoch',0) and not (UPDATES.action(STATE['transcript']) or is_help(STATE['transcript'])):
             STATE['pending']=None
             speak('Radio connection changed. Please repeat the command.')
-        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']) and not UPDATES.action(STATE['transcript']) and not is_help(STATE['transcript']):
+        elif STATE.get('radio_setup_required') and not confirmation and not parse_shutdown(STATE['transcript']) and not UPDATES.action(STATE['transcript']) and not is_help(STATE['transcript']) and parse_confirmations(STATE['transcript']) is None:
             model=STATE['transcript'].strip().rstrip('.')
             if model.lower()=='cancel':
                 command('cancel')
@@ -719,7 +761,7 @@ def recognize(confirmation=False,epoch=None):
 
 PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>FTX-1 audio assistant</title>
 <style>body{font:22px system-ui;max-width:750px;margin:30px auto;padding:20px}button{font:inherit;padding:20px;margin:8px}#status{padding:20px;background:#eee}</style>
-<h1>FTX-1 audio assistant</h1><p>Live radio — confirmed setting changes.</p>
+<h1>FTX-1 audio assistant</h1><p>Live radio setting changes.</p>
 <p>Say “help” or “list commands” for the complete spoken command guide. Unrecognized commands also read the guide.</p>
 <p>While help is speaking, click the wheel to stop it and hear “Help cancelled.”</p>
 <p>Say “update assistant” to check for assistant updates.</p>
@@ -727,6 +769,7 @@ PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=de
 <p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
 <p>With an antenna or dummy load connected, say “read SWR.” After the prompt, key the FTX-1 briefly and release to hear the estimate.</p>
 <p>Say “start field tuning” for temporary CW and minimum CAT power. Say “finish tuning” to restore the saved frequency, mode and power. Confirm each proposal with the wheel. Keying remains manual.</p>
+<p>Say “disable confirmations” to make frequency, mode, power and tuning changes without asking, or “enable confirmations” to be asked again. Updates and shutdown always ask.</p>
 <button onclick="send('start')">Listen</button><button onclick="send('cancel')">Cancel</button>
 <p id="status" role="status"></p><p id="heard"></p><p id="timing"></p>
 <script>async function send(action){let r=await fetch('/'+action,{method:'POST'});if(!r.ok)alert(await r.text());}
@@ -818,6 +861,7 @@ if __name__ == '__main__':
     # Restore before any startup speech; fail service startup rather than announce
     # at an unintended hardware default. systemd retries after USB becomes ready.
     restore_volume()
+    restore_confirmations()
     STATE['speech_detector'] = warm_detector()
     configure(None)
     CONNECTIONS.tick()
@@ -828,6 +872,7 @@ if __name__ == '__main__':
     if CONNECTION_NOTICES:
         speak(CONNECTION_NOTICES.popleft())
     else:speak('Assistant ready. Waiting for a radio.')
+    if not STATE['confirmations']:speak('Confirmations are disabled.')
     STATE['field_tuning_active']=TUNING.active
     threading.Thread(target=CONNECTIONS.run,daemon=True).start()
     threading.Thread(target=announce_volume_changes,daemon=True).start()

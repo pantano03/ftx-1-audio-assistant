@@ -17,6 +17,8 @@ Recording ends after about 1.5 seconds without detected human speech. Wind filte
 
 Read commands require no confirmation. Changes to frequency, mode and power, field-tuning actions, application installation and shutdown need a physical wheel click after the proposal. Listen carefully before clicking. Spoken confirm does not approve a change. Say cancel or remain silent to reject it. Repeat reads a pending proposal again. Asking for help or giving an unrecognized command clears the proposal.
 
+To skip the click for frequency, mode, power and field-tuning changes, say **disable confirmations**. Say **enable confirmations** to bring it back. Shutdown and updates always need a click.
+
 The assistant checks that radio state still matches the proposal before writing, then verifies the result. If you turn a radio knob while a proposal is pending, it may reject the change; give the command again.
 
 ## Frequency examples

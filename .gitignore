@@ -8,6 +8,7 @@ signing-key.pem
 *private*.pem
 *.tar.gz
 .speaker-volume*
+.confirmations*
 .radio-profiles*
 .receiver-audio-recovery*
 .field-tuning*
