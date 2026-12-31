@@ -26,7 +26,7 @@ Say **help**, **list commands**, or **what can I say** to hear the complete guid
 
 ## Additional accepted phrases
 
-Read commands also accept current frequency, read the frequency, tell me the frequency, what is the frequency, what is my frequency, and the corresponding phrases for mode or power. Help also accepts help me, list all commands, available commands and what commands can I use. Mode selection accepts set, change, select or switch mode to, optionally with the word the before mode. Use an exact mode name or abbreviation; ambiguous sideband alone asks which sideband.
+Read commands also accept current frequency, read the frequency, tell me the frequency, what is the frequency, what is my frequency, and the corresponding phrases for mode or power. Help also accepts help me, list all commands, available commands and what commands can I use. Frequency and power changes accept set or change, optionally with the word the. Numbers such as one hundred watts and one forty six point five two are accepted. Mode selection accepts set, change, select or switch mode to, optionally with the word the before mode. Use an exact mode name or abbreviation; ambiguous sideband alone asks which sideband.
 
 ## Mode choices
 
