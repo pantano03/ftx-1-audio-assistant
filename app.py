@@ -1,6 +1,5 @@
 """Offline speech assistant with explicitly confirmed FTX-1 settings."""
 import json
-import os
 import signal
 import re
 import subprocess
@@ -27,6 +26,7 @@ from recognition_engine import transcribe
 from mode_commands import mode_command
 from command_help import UnrecognizedCommand, is_help, spoken_help
 from speech_stream import confirmation_question, prefetched_sentences
+from storage import save_text
 
 ROOT = Path(__file__).resolve().parent
 TUNING = FieldTuning(ROOT / '.field-tuning.json',snapshot,setting_frame,tuning_context,MODES,SERIAL_LOCK)
@@ -190,7 +190,8 @@ def reading_description(parameter, readings):
     power = readings['power']
     if power is None:
         return 'Power readback in watts is not supported by this radio profile.'
-    return f"Configured {readings['power_unit']} power. {power} watts."
+    watts = f'{power:.1f}'.removesuffix('.0')
+    return f"Configured {readings['power_unit']} power. {watts} watts."
 
 def swr_description(raw):
     if raw >= SWR_SCALE[-1][0]:
@@ -446,7 +447,9 @@ def apply_change(change):
         return
     readings = snapshot((change['action'], change['value']), change['baseline'])
     STATE.update(readings)
-    speak('Verified. ' + setting_description(change['action'], change['value']) + '.')
+    # Report the mode actually read back: Hamlib cannot tell the C4FM modes apart.
+    verified = 'mode to ' + readings['mode'] if change['action'] == 'mode' else setting_description(change['action'], change['value'])
+    speak('Verified. ' + verified + '.')
 
 def setting_description(parameter, value):
     if parameter == 'frequency':
@@ -621,16 +624,7 @@ def adjust_volume(direction):
 
 def save_preference(name, text):
     """Persist an operator setting across application restarts and reboots."""
-    target = ROOT / name
-    temporary = target.with_suffix('.tmp')
-    with temporary.open('w') as saved:
-        saved.write(text)
-        saved.flush()
-        os.fsync(saved.fileno())
-    temporary.replace(target)
-    directory = os.open(ROOT,os.O_RDONLY | os.O_DIRECTORY)
-    try: os.fsync(directory)
-    finally: os.close(directory)
+    save_text(ROOT / name, text)
 
 def set_confirmations(enabled):
     # If saving fails, this session is left asking rather than not asking.
@@ -807,9 +801,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path=='/maintenance/release':end_maintenance()
                 else:self.send_error(404);return
             try:RADIO_AUDIO.recover()
-            except Exception:
-                end_maintenance()
-                self.send_error(409,'Receiver audio recovery is pending.');return
+            except Exception as error:
+                STATE['radio_audio_error']=str(error)
+                # With no radio connected there is nothing to restore yet. The
+                # durable record survives the restart and is retried then.
+                if STATE['radio_connected']:
+                    end_maintenance()
+                    self.send_error(409,'Receiver audio recovery is pending.');return
             self.send_response(204);self.end_headers();return
         if self.path == '/start':
             if not start_listening():
@@ -842,6 +840,10 @@ def connection_changed(event,profile,message):
             STATE.update(radio_connected=False,frequency=None,mode=None,power=None)
         elif event=='unknown':
             STATE.update(radio_connected=False,radio_setup_required=True)
+        elif event=='removed':
+            STATE['radio_setup_required']=False
+            if STATE['pending'] is not None and STATE['pending']['action']=='radio_profile':
+                STATE['pending']=None
         elif event=='error':
             STATE['connection_error']=message
             return
@@ -864,7 +866,12 @@ if __name__ == '__main__':
     restore_confirmations()
     STATE['speech_detector'] = warm_detector()
     configure(None)
-    CONNECTIONS.tick()
+    # An unresponsive radio must not hold up startup: the updater rolls back a
+    # release whose status page is not available within 45 seconds.
+    scanned=threading.Event()
+    threading.Thread(target=CONNECTIONS.run,args=(scanned,),daemon=True).start()
+    scanned.wait(10)
+    BUSY=True  # Pause further scanning until the startup announcements finish.
     try:RADIO_AUDIO.recover()
     except Exception as error:STATE['radio_audio_error']=str(error)
     update_notice=UPDATES.notice()
@@ -874,7 +881,7 @@ if __name__ == '__main__':
     else:speak('Assistant ready. Waiting for a radio.')
     if not STATE['confirmations']:speak('Confirmations are disabled.')
     STATE['field_tuning_active']=TUNING.active
-    threading.Thread(target=CONNECTIONS.run,daemon=True).start()
+    BUSY=False
     threading.Thread(target=announce_volume_changes,daemon=True).start()
     threading.Thread(target=watch_controls,args=(wheel_click,long_press,adjust_volume,
         controls_status,lambda seconds:STATE.update(button_event_delay_seconds=round(seconds,3))),daemon=True).start()

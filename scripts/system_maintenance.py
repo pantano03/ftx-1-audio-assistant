@@ -114,9 +114,8 @@ def main():
             if acquired:
                 try:app_request('/maintenance/release',True)
                 except Exception:pass
+            # Keep bounded logs; never remove application state or audio profiles.
             for old in sorted(STATE.glob('packages-*.log'),key=lambda p:p.stat().st_mtime,reverse=True)[12:]:old.unlink()
-        # Keep bounded logs; never remove application state or audio profiles.
-        for old in sorted(STATE.glob('packages-*.log'),key=lambda p:p.stat().st_mtime,reverse=True)[12:]:old.unlink()
         if args.reboot and Path('/var/run/reboot-required').exists():
             call('/usr/bin/systemctl','reboot')
 

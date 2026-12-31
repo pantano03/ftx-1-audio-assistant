@@ -1,5 +1,4 @@
 """Restricted Hamlib bridge. No raw CAT, TX, PTT, keyer or tuner API is exposed."""
-import json
 import math
 import os
 import re
@@ -135,7 +134,8 @@ class Hamlib:
             if not re.fullmatch('[A-Z0-9-]+',mode):raise ValueError('Radio mode was not recognized.')
         except ValueError:mode=None
         reverse={value:key for key,value in MODE_CODES.items()}
-        spoken=spoken_modes.get(reverse.get(mode),mode)
+        # Hamlib has one C4FM mode for both digital narrow and voice wide.
+        spoken='C four F M' if mode=='C4FM' else spoken_modes.get(reverse.get(mode),mode)
         power=None
         try:
             if mode is None:raise ValueError('Mode unavailable for power conversion')
@@ -171,10 +171,13 @@ class Hamlib:
         elif action=='mode':self.call('set_mode',MODE_CODES[value],0)
         else:self.call('set_level','RFPOWER',f'{relative:.9f}')
         actual=self.readings(modes)
-        target=modes[value] if action=='mode' else value
-        tolerance=.05 if action=='power' else 0
-        if (abs(actual[action]-target)>tolerance if isinstance(target,(int,float)) and actual[action] is not None
-            else actual[action]!=target):
+        if action=='mode':matched=actual['hamlib_mode']==MODE_CODES[value]
+        elif actual[action] is None:matched=False
+        else:
+            # Radios commonly store power in 255 steps; allow one step of rounding.
+            tolerance=max(.05,value/relative/250) if action=='power' and relative else 0
+            matched=abs(actual[action]-value)<=tolerance
+        if not matched:
             raise ValueError('Radio readback did not match the requested setting.')
         return actual
 

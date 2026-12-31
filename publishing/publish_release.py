@@ -17,6 +17,25 @@ def run(*args, **options):
     return subprocess.run(list(args),check=True,**options)
 
 
+def git(checkout, *args):
+    return run('git','-C',str(checkout),*args,capture_output=True,text=True).stdout
+
+
+def at_risk(checkout, extracted, names):
+    """Application files changed on main since the last release that this build lacks."""
+    tags=git(checkout,'tag','--merged','HEAD','--sort=-v:refname','--list','v*').split()
+    changed=(git(checkout,'diff','--name-only',tags[0],'HEAD') if tags else git(checkout,'ls-files')).splitlines()
+    result=[]
+    for name in changed:
+        # version.json always differs; paths outside the payload are not replaced.
+        if name=='version.json' or not core.allowed(name):continue
+        source,built=Path(checkout)/name,Path(extracted)/name
+        if not source.exists():
+            if built.exists():result.append(name)  # Deleted on main, still on development.
+        elif name not in names or not built.exists() or source.read_bytes()!=built.read_bytes():result.append(name)
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--version',required=True)
@@ -24,6 +43,8 @@ def main():
     p.add_argument('--identity',type=Path,default=Path.home()/'.ssh/id_ed25519_ftx_assistant')
     p.add_argument('--repository',default='pantano03/ftx-1-audio-assistant')
     p.add_argument('--notes-file',type=Path,required=True)
+    p.add_argument('--overwrite-main',action='store_true',
+                   help='Publish even if the development unit lacks application changes that are on main')
     args=p.parse_args()
     core.version(args.version)
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*@[A-Za-z0-9.-]+',args.dev):p.error('Use user@hostname or user@IPv4')
@@ -57,6 +78,10 @@ def main():
         account=json.loads(run('gh','api','user',capture_output=True,text=True).stdout)
         run('git','-C',str(checkout),'config','user.name',account['login'])
         run('git','-C',str(checkout),'config','user.email',str(account['id'])+'+'+account['login']+'@users.noreply.github.com')
+        lost=at_risk(checkout,extracted,manifest['files'])
+        if lost and not args.overwrite_main:
+            raise SystemExit('The development unit does not match changes already on main: '+', '.join(lost)+
+                             '. Copy main to the unit first, or use --overwrite-main. Nothing was published.')
         for name in manifest['files']:
             destination=checkout/name
             if destination.parent.is_symlink():raise ValueError('Unexpected repository symlink')

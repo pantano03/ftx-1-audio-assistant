@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 # Import the hardware-free test harness before the application.
-import test_settings
+import test_settings  # noqa: F401
 import app
 
 class ShutdownTests(unittest.TestCase):
