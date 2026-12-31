@@ -13,7 +13,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from piper import PiperVoice
-from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sample, signal_sample, tuning_context, SERIAL_LOCK
+from cat_radio import snapshot, setting_frame, MODES, configure, ping, swr_sample, signal_sample, tuning_context, zero_in_cw, SERIAL_LOCK
 from field_tuning import FieldTuning
 from audio_controls import capture, cue, watch_controls
 from voice_activity import warm_detector
@@ -71,6 +71,10 @@ SWR_SCALE = ((12, 1.0), (39, 1.35), (65, 1.5), (89, 2.0), (242, 5.0))
 # Raw S-meter value at S0 through S9, from the same Hamlib table (FTX1_STR_CAL).
 S_UNITS = (0, 12, 27, 40, 55, 65, 80, 95, 112, 130)
 SIGNAL_SECONDS = 2  # Long enough to catch a voice peak between words.
+# Voice stations normally sit on a whole kilohertz, except on 60 meters, where
+# the usual channel dial settings end in .5 (5330.5, 5346.5, 5371.5, 5403.5).
+ROUND_MODES = ('upper sideband', 'lower sideband', 'A M', 'narrow A M')
+SIXTY_METERS = (5330000, 5407000)
 
 def parse_shutdown(text):
     return re.sub(r'\s+',' ',re.sub(r'[.!?;,]','',text.lower())).strip() in SHUTDOWN_PHRASES
@@ -140,6 +144,9 @@ def parse(text):
         return 'read swr', None
     if re.fullmatch(r"(?:(?:read|give me|what is|what's)(?: the| a| my)? )?signal report", text):
         return 'signal report', None
+    # Whisper may write "zero in" as "0 in", "zero-in" or "zeroing".
+    if re.fullmatch(r'(?:zero|0)[- ]?(?:in|ing|beat)(?: on)?(?: the)?(?: (?:frequency|signal|station))?', text):
+        return 'zero in', None
     aliases = {}
     for parameter in ('frequency', 'mode', 'power'):
         for phrase in (parameter, 'current ' + parameter, 'read ' + parameter,
@@ -234,6 +241,32 @@ def read_signal():
         time.sleep(.05)
     STATE['signal_raw'] = peak
     speak(signal_description(peak))
+
+def zero_in():
+    """CW uses the radio's own zero-in. Voice can only assume a whole kilohertz."""
+    if TUNING.active:raise ValueError('Finish tuning before changing operating settings.')
+    baseline = snapshot()
+    STATE.update(baseline)
+    mode, hz = baseline['mode'], baseline['frequency']
+    if mode in ('C W upper', 'C W lower'):
+        propose_change(dict(action='zero_in', baseline=baseline,
+                            prompt=confirmation_question('Zero in on the C W signal')))
+        return
+    if mode not in ROUND_MODES:
+        raise ValueError('Zero in works in sideband, A M and C W. Nothing was changed.')
+    if SIXTY_METERS[0] <= hz <= SIXTY_METERS[1]:
+        raise ValueError('Stations on 60 meters are often not on a whole kilohertz. Nothing was changed. Please say the frequency.')
+    below, offset = hz - hz % 1000, hz % 1000
+    if offset == 0:
+        speak('Already on a whole kilohertz. ' + frequency(hz) + '.')
+        return
+    if offset == 500:
+        raise ValueError('Halfway between ' + frequency(below) + ' and ' + frequency(below + 1000) +
+                         '. Nothing was changed. Please say the frequency.')
+    target = below + 1000 if offset > 500 else below
+    setting_frame('frequency', target, baseline)
+    propose_change(dict(action='frequency', value=target, baseline=baseline,
+                        prompt=confirmation_question('Set ' + setting_description('frequency', target))))
 
 def read_swr():
     port = STATE.get('radio_port')
@@ -441,6 +474,9 @@ def command(text):
     if action == 'signal report':
         read_signal()
         return
+    if action == 'zero in':
+        zero_in()
+        return
     if action in ('status', 'read frequency', 'read mode', 'read power'):
         readings = snapshot()
         STATE.update(readings)
@@ -479,6 +515,14 @@ def apply_change(change):
             speak(('Field tuning ready. C W. ' + str(readings['power']) + ' watts. ' + frequency(readings['frequency']) + '.')
                   if change['action']=='field_start' else 'Original frequency, mode and power restored.')
         finally:STATE['field_tuning_active']=TUNING.active
+        return
+    if change['action'] == 'zero_in':
+        readings = zero_in_cw(change['baseline'])
+        STATE.update(readings)
+        if readings['frequency'] == change['baseline']['frequency']:
+            speak('The frequency did not move. It may already be zeroed in, or no signal was heard.')
+        else:
+            speak('Zeroed in. ' + frequency(readings['frequency']) + '.')
         return
     readings = snapshot((change['action'], change['value']), change['baseline'])
     STATE.update(readings)
@@ -798,6 +842,7 @@ PAGE = '''<!doctype html><html lang="en"><meta name="viewport" content="width=de
 <p>Say “status” to hear frequency, mode, and power together, or say “read frequency,” “read mode,” or “read power.” For changes, say “set frequency to fourteen point two five zero,” “set mode to upper sideband,” or “set power to five watts.”</p>
 <p>With an antenna or dummy load connected, say “read SWR.” After the prompt, key the FTX-1 briefly and release to hear the estimate.</p>
 <p>While a station is transmitting, say “signal report” to hear its strength on the S-meter, such as “Received five nine.”</p>
+<p>After tuning by ear, say “zero in.” On sideband and AM it moves to the nearest whole kilohertz. On CW it uses the radio’s own zero-in on the signal being received.</p>
 <p>Say “start field tuning” for temporary CW and minimum CAT power. Say “finish tuning” to restore the saved frequency, mode and power. Confirm each proposal with the wheel. Keying remains manual.</p>
 <p>Say “disable confirmations” to make frequency, mode, power and tuning changes without asking, or “enable confirmations” to be asked again. Updates and shutdown always ask.</p>
 <button onclick="send('start')">Listen</button><button onclick="send('cancel')">Cancel</button>

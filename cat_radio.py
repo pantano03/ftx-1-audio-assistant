@@ -204,6 +204,40 @@ def signal_sample(expected_port):
         release_native(connection)
 
 @serialized
+def zero_in_cw(expected):
+    """Run the radio's CW auto zero-in once on MAIN and return the new readings.
+
+    ZI is set-only and has no acknowledgement, so the dial is watched instead.
+    """
+    if ACTIVE_PROFILE.get('driver') != 'ftx1' or ACTIVE_PROFILE.get('identification') != 'ID0840;':
+        raise ValueError('C W zero in is available for the F T X one.')
+    if snapshot() != expected:
+        raise ValueError('Radio settings or connection changed. Please repeat your command.')
+    connection = native_connection(expected['radio_port'])
+    try:
+        if read_reply(connection, 'TX;', r'TX([012])')[1] != '0':
+            raise ValueError('Release the key, then say zero in again.')
+        connection.reset_input_buffer()
+        connection.write(b'ZI0;')
+        connection.flush()
+        if connection.read_until(b';', size=256) == b'?;':
+            raise ValueError('Radio rejected zero in. Nothing was changed.')
+        try:
+            previous = expected['frequency']
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                hz = int(read_reply(connection, 'FA;', r'FA(\d{9})')[1])
+                if hz == previous != expected['frequency']:
+                    break  # Moved, and has now settled.
+                previous = hz
+                time.sleep(.15)
+        except ValueError as error:
+            raise ValueError('Zero in was sent, but the frequency could not be read. Please read the frequency.') from error
+    finally:
+        release_native(connection)
+    return snapshot()
+
+@serialized
 def tuning_context():
     """Read-only tuning interlock; never sends a TX/PTT setting command.
 
